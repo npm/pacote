@@ -144,6 +144,8 @@ Options object is cloned, and mutated along the way to add integrity, resolved, 
   This allows you to easily avoid hitting the registry multiple times (even just to validate the cache) for a given packument, since it is unlikely to change in the span of a single command.
 * `verifySignatures` A boolean that will make pacote verify the integrity signature of a manifest, if present.
   There must be a configured `_keys` entry in the config that is scoped to the registry the manifest is being fetched from.
+  The signature is checked against the integrity that the registry published.
+  If the `integrity` option is also specified, the digest that the tarball is checked against must be part of that signed integrity, or an `EINTEGRITYSIGNATURE` error is raised.
 * `verifyAttestations` A boolean that will make pacote verify Sigstore attestations, if present.
   There must be a configured `_keys` entry in the config that is scoped to the registry the manifest is being fetched from.
 * `tufCache` Where to store metadata/target files when retrieving the package attestation key material via TUF.

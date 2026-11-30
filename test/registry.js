@@ -1,4 +1,5 @@
 const t = require('tap')
+const crypto = require('node:crypto')
 const path = require('node:path')
 const fs = require('node:fs')
 const mr = require('npm-registry-mock')
@@ -278,6 +279,112 @@ t.test('provided integrity is not replaced by registry integrity', t => {
       t.equal(data.integrity, String(expected), 'result integrity')
     })
   }
+
+  t.test('verifies signatures over the integrity the registry published', t => {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+    })
+    const keyid = 'SHA256:pinned-test-key'
+    const signedFetcher = (t, { pin, published, signed = published }) => {
+      const sig = crypto.createSign('SHA256')
+        .update(`pinned@1.0.0:${signed}`)
+        .sign(privateKey, 'base64')
+      const { opts } = mockRegistry(t, {
+        ...(published && { integrity: published }),
+        signatures: [{ keyid, sig }],
+      })
+      return new RegistryFetcher('pinned@1.0.0', {
+        ...opts,
+        integrity: pin,
+        verifySignatures: true,
+        [`//${new URL(opts.registry).host}/:_keys`]: [{
+          expires: null,
+          keyid,
+          pemkey: publicKey.export({ type: 'spki', format: 'pem' }),
+        }],
+      })
+    }
+    const sha1 = integrity(original, 'sha1')
+    const sha512 = integrity(original, 'sha512')
+
+    // the npm registry signs a single sha512, but other registries may sign more
+    const accepted = {
+      'part of a signed integrity with more algorithms': { pin: sha512, published: `${sha512} ${sha1}` },
+      'a weaker algorithm that the registry also signed': { pin: sha1, published: `${sha512} ${sha1}` },
+      'signed by a registry without integrity': { pin: sha512, published: null, signed: sha512 },
+    }
+    for (const [name, options] of Object.entries(accepted)) {
+      t.test(`accepts a provided integrity ${name}`, async t => {
+        const mani = await signedFetcher(t, options).manifest()
+        t.equal(mani._integrity, options.pin, 'manifest integrity is the provided integrity')
+        t.ok(mani._signatures, 'signatures were verified')
+      })
+    }
+
+    // the tarball is only checked against the provided sha1, so a signature
+    // over the registry's sha512 does not cover it
+    t.test('rejects a provided integrity that the registry did not sign', async t => {
+      await t.rejects(signedFetcher(t, { pin: sha1, published: sha512 }).manifest(), {
+        code: 'EINTEGRITYSIGNATURE',
+        message: /does not include the provided integrity/,
+      })
+    })
+
+    t.end()
+  })
+
+  t.test('verifies attestations against the integrity the tarball is checked with', t => {
+    const sha512 = integrity(original, 'sha512')
+    const statement = {
+      subject: [{
+        name: 'pkg:npm/pinned@1.0.0',
+        digest: { sha512: ssri.parse(sha512).hexDigest() },
+      }],
+    }
+    const attestedFetcher = (t, pin) => {
+      const { server, opts } = mockRegistry(t, {
+        integrity: sha512,
+        attestations: {
+          url: 'https://registry.example.com/-/npm/v1/attestations/pinned@1.0.0',
+          provenance: { predicateType: 'https://slsa.dev/provenance/v0.2' },
+        },
+      })
+      server.get('/-/npm/v1/attestations/pinned@1.0.0').reply(200, {
+        attestations: [{
+          predicateType: 'https://slsa.dev/provenance/v0.2',
+          bundle: {
+            dsseEnvelope: {
+              payload: Buffer.from(JSON.stringify(statement)).toString('base64'),
+              payloadType: 'application/vnd.in-toto+json',
+              // keyless, so no registry keys are needed
+              signatures: [{ keyid: '', sig: 'keyless' }],
+            },
+          },
+        }],
+      })
+      return new MockedRegistryFetcher('pinned@1.0.0', {
+        ...opts,
+        integrity: pin,
+        verifyAttestations: true,
+      })
+    }
+
+    t.test('accepts a provided sha512 that matches the attestation', async t => {
+      const mani = await attestedFetcher(t, sha512).manifest()
+      t.equal(mani._integrity, sha512, 'manifest integrity is the provided integrity')
+      t.ok(mani._attestations, 'attestations were verified')
+    })
+
+    // attestations cover the sha512, but the tarball is only checked against
+    // the provided sha1.  This also failed before, when the values were merged.
+    t.test('rejects a provided sha1, which the attestation does not cover', async t => {
+      await t.rejects(attestedFetcher(t, integrity(original, 'sha1')).manifest(), {
+        code: 'EATTESTATIONSUBJECT',
+      })
+    })
+
+    t.end()
+  })
 
   t.end()
 })
