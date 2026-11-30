@@ -2,6 +2,7 @@ const t = require('tap')
 const path = require('node:path')
 const fs = require('node:fs')
 const mr = require('npm-registry-mock')
+const ssri = require('ssri')
 const tnock = require('./fixtures/tnock')
 // Stub out sigstore verification for testing to avoid needing to refresh the tuf cache
 const RegistryFetcher = require('../lib/registry.js')
@@ -137,17 +138,148 @@ t.test('provide invalid integrity, fails to manifest', async t => {
   })
 })
 
-t.test('provide different type of integrity, concats', async t => {
+t.test('provide different type of integrity, keeps the provided integrity', async t => {
   const f = new RegistryFetcher('@isaacs/namespace-test', {
     registry,
     cache,
     integrity: 'sha1-1111111111111111111111111111111111111111',
   })
   return f.manifest().then(mani =>
-    t.equal(
-      mani._integrity,
-      'sha1-1111111111111111111111111111111111111111 sha512-5ZYe1LgwHIaag0p9loMwsf5N/wJ4XAuHVNhSO+qulQOXWnyJVuco6IZjo+5u4ZLF/GimdHJcX+QK892ONfOCqQ=='
-    ))
+    t.equal(mani._integrity, 'sha1-1111111111111111111111111111111111111111'))
+})
+
+t.test('provided integrity is not replaced by registry integrity', t => {
+  const original = fs.readFileSync(path.join(__dirname, 'fixtures/abbrev-1.1.1.tgz'))
+  const substitute = fs.readFileSync(path.join(__dirname, 'fixtures/bin-string.tgz'))
+  const integrity = (data, algorithm) =>
+    ssri.fromData(data, { algorithms: [algorithm] }).toString()
+  const tarballPath = '/pinned/-/pinned-1.0.0.tgz'
+
+  // a host per test keeps unused optional mocks from leaking into other tests
+  let hosts = 0
+  const mockRegistry = (t, dist, tarball) => {
+    const host = `https://pinned-${++hosts}.example.com`
+    const server = tnock(t, host)
+    server.get('/pinned').reply(200, {
+      name: 'pinned',
+      'dist-tags': { latest: '1.0.0' },
+      versions: {
+        '1.0.0': {
+          name: 'pinned',
+          version: '1.0.0',
+          dist: { tarball: `${host}${tarballPath}`, ...dist },
+        },
+      },
+    })
+    if (tarball) {
+      server.get(tarballPath).reply(200, tarball)
+      // pacote retries once after an integrity failure
+      server.get(tarballPath).optionally().reply(200, tarball)
+    }
+    const dir = t.testdir()
+    return {
+      dir,
+      server,
+      resolved: `${host}${tarballPath}`,
+      opts: { registry: host, cache: path.join(dir, 'cache'), packumentCache: new Map() },
+    }
+  }
+
+  for (const algorithm of ['sha1', 'sha256', 'sha384']) {
+    t.test(`rejects a substitute matching only a stronger registry hash: ${algorithm}`,
+      async t => {
+        const { dir, opts } = mockRegistry(t,
+          { integrity: integrity(substitute, 'sha512') }, substitute)
+        const fetcher = new RegistryFetcher('pinned@1.0.0', {
+          ...opts,
+          integrity: integrity(original, algorithm),
+        })
+        await t.rejects(fetcher.extract(path.join(dir, 'package')), {
+          code: 'EINTEGRITY',
+          algorithm,
+        })
+      })
+  }
+
+  t.test('rejects a substitute when registry integrity includes the provided digest',
+    async t => {
+      const pin = integrity(original, 'sha1')
+      const { dir, opts } = mockRegistry(t,
+        { integrity: `${pin} ${integrity(substitute, 'sha512')}` }, substitute)
+      const fetcher = new RegistryFetcher('pinned@1.0.0', { ...opts, integrity: pin })
+      await t.rejects(fetcher.extract(path.join(dir, 'package')), {
+        code: 'EINTEGRITY',
+        algorithm: 'sha1',
+      })
+    })
+
+  for (const withResolved of [false, true]) {
+    t.test(`rejects a cached substitute, resolved=${withResolved}`, async t => {
+      const { server, resolved, opts } = mockRegistry(t,
+        { integrity: integrity(substitute, 'sha512') })
+      server.get(tarballPath).reply(200, substitute)
+      server.get(tarballPath).optionally().times(2).reply(200, substitute)
+      // caches the substitute under the registry's sha512
+      await new RegistryFetcher('pinned@1.0.0', opts).tarball()
+
+      const fetcher = new RegistryFetcher('pinned@1.0.0', {
+        ...opts,
+        integrity: integrity(original, 'sha1'),
+        ...(withResolved ? { resolved } : {}),
+      })
+      await t.rejects(fetcher.tarball(), { code: 'EINTEGRITY', algorithm: 'sha1' })
+    })
+  }
+
+  t.test('rejects registry integrity that conflicts on any shared algorithm', async t => {
+    const { opts } = mockRegistry(t, {
+      integrity: `${integrity(original, 'sha512')} ${integrity(substitute, 'sha1')}`,
+    })
+    const fetcher = new RegistryFetcher('pinned@1.0.0', {
+      ...opts,
+      integrity: `${integrity(original, 'sha512')} ${integrity(original, 'sha1')}`,
+    })
+    await t.rejects(fetcher.manifest(), {
+      code: 'EINTEGRITY',
+      message: /when using sha1/,
+    })
+  })
+
+  t.test('manifests sharing a packument keep their own integrity', async t => {
+    const pin = integrity(original, 'sha1')
+    const published = integrity(original, 'sha512')
+    const { opts } = mockRegistry(t, { integrity: published })
+    const pinned = await new RegistryFetcher('pinned@1.0.0', { ...opts, integrity: pin })
+      .manifest()
+    const unpinned = await new RegistryFetcher('pinned@1.0.0', opts).manifest()
+    t.equal(pinned._integrity, pin)
+    t.equal(unpinned._integrity, published)
+  })
+
+  const compatible = {
+    'registry sha512 integrity': ['sha1', { integrity: integrity(original, 'sha512') }],
+    'legacy registry shasum': ['sha512', {
+      shasum: ssri.fromData(original, { algorithms: ['sha1'] }).hexDigest(),
+    }],
+  }
+  for (const [name, [algorithm, dist]] of Object.entries(compatible)) {
+    t.test(`keeps a ${algorithm} integrity with ${name}`, async t => {
+      const pin = integrity(original, algorithm)
+      const { opts } = mockRegistry(t, dist, original)
+      const fetcher = new RegistryFetcher('pinned@1.0.0', { ...opts, integrity: pin })
+      const mani = await fetcher.manifest()
+      t.equal(mani._integrity, pin, 'manifest integrity is the provided integrity')
+      t.match(mani.dist, dist, 'registry integrity is still available in dist')
+      const data = await fetcher.tarball()
+      t.ok(data.equals(original), 'fetched the expected tarball')
+      // the cache adds the sha512 of the verified bytes, but no registry values
+      const expected = ssri.parse(pin)
+      expected.merge(integrity(original, 'sha512'))
+      t.equal(data.integrity, String(expected), 'result integrity')
+    })
+  }
+
+  t.end()
 })
 
 t.test('provide matching integrity, totes ok, includes signature', async t => {
