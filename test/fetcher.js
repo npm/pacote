@@ -219,12 +219,12 @@ t.test('extract', t => {
                 'cache',
                 /file:test\/fixtures\/abbrev-1.1.1.tgz.*(cache hit)/,
               ],
-              ['warn', 'tar', 'zlib: incorrect header check'],
+              ['warn', 'tar', 'incorrect header check'],
               [
                 'silly',
                 'tar',
                 {
-                  message: 'zlib: incorrect header check',
+                  message: 'incorrect header check',
                   errno: Number,
                   code: 'Z_DATA_ERROR',
                   recoverable: false,
@@ -252,12 +252,12 @@ t.test('extract', t => {
                 'cache',
                 /file:test\\fixtures\\abbrev-1.1.1.tgz.*(cache hit)/,
               ],
-              ['warn', 'tar', 'zlib: incorrect header check'],
+              ['warn', 'tar', 'incorrect header check'],
               [
                 'silly',
                 'tar',
                 {
-                  message: 'zlib: incorrect header check',
+                  message: 'incorrect header check',
                   errno: Number,
                   code: 'Z_DATA_ERROR',
                   recoverable: false,

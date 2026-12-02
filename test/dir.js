@@ -120,12 +120,41 @@ t.test('missing dir cannot be packed', async t => {
 })
 
 t.test('when read fails', async t => {
-  const read = fs.read
-  t.teardown(() => fs.read = read)
-  const poop = new Error('poop')
-  fs.read = (...args) => setTimeout(() => args[args.length - 1](poop))
   const f = new DirFetcher(preparespec, { tree: await loadActual() })
-  return t.rejects(f.extract(me + '/nope'), poop)
+  // tar reads each file to pack through a FileHandle of fs.promises.
+  // Fail only the reads of the files of the package, so that the test
+  // proves that an error of the pack is passed on.
+  const open = fs.promises.open
+  t.teardown(() => fs.promises.open = open)
+  const poop = new Error('poop')
+  const packed = []
+  fs.promises.open = async (...args) => {
+    const handle = await open(...args)
+    if (resolve(String(args[0])).startsWith(prepare)) {
+      packed.push(args[0])
+      handle.read = async () => {
+        throw poop
+      }
+    }
+    return handle
+  }
+  await t.rejects(f.extract(me + '/nope'), poop)
+  t.ok(packed.length, 'the error came from a file of the package')
+})
+
+t.test('an error of the tarball stream while the pack waits is emitted once', async t => {
+  const f = new DirFetcher(abbrevspec, { tree: await loadActual(abbrev) })
+  const stream = f[Symbol.for('pacote.Fetcher._tarballFromResolved')]()
+  const errors = []
+  stream.on('error', er => errors.push(er))
+  // nothing reads the stream, so the pack waits for drain after the first chunk
+  while (!stream.bufferLength) {
+    await new Promise(res => setImmediate(res))
+  }
+  const poop = new Error('poop')
+  stream.emit('error', poop)
+  await new Promise(res => setTimeout(res, 50))
+  t.same(errors, [poop], 'the error is emitted one time')
 })
 
 t.test('make bins executable', async t => {
