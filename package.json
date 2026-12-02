@@ -49,7 +49,7 @@
     "@gar/promise-retry": "^1.0.0",
     "@npmcli/git": "^8.0.0",
     "@npmcli/installed-package-contents": "^5.0.0",
-    "@npmcli/package-json": "^8.0.0",
+    "@npmcli/package-json": "^8.0.1",
     "@npmcli/promise-spawn": "^10.0.0",
     "@npmcli/run-script": "^11.0.0",
     "cacache": "^21.0.1",
