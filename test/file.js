@@ -75,3 +75,18 @@ t.test('with readme', async t => {
     'bdfc8890fe1cc8858ea97439db06dcfb0e33d32ab634d0fff3bcf4a6e69385925eb1b86ac69d79ff56d4cd35f36d01f67dff546d7a192ccd4f6a7138a2d1',
   ], 'write cache content file')
 })
+
+t.test('checks the integrity of data after the end of the archive', async t => {
+  // tar stops at the end of the archive. The rest of the tarball must
+  // still be read, so that its integrity is checked.
+  const ssri = require('ssri')
+  const good = fs.readFileSync(abbrev)
+  const dir = t.testdir({
+    'extra.tgz': Buffer.concat([good, require('node:zlib').gzipSync(Buffer.alloc(1024))]),
+  })
+  const f = new FileFetcher(`file:${resolve(dir, 'extra.tgz')}`, {
+    cache: resolve(dir, 'cache'),
+    integrity: ssri.fromData(good),
+  })
+  await t.rejects(f.extract(resolve(dir, 'out')), { code: 'EINTEGRITY' })
+})
