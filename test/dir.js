@@ -201,3 +201,103 @@ t.test('with prepare script and ignoreScripts true', async t => {
   await f.extract(me + '/prepare-ignore')
   t.ok(!shouldNotBePopulated)
 })
+
+t.test('packs hoisted bundles for each workspace', async t => {
+  const packageFiles = (name, index, options = {}) => ({
+    'package.json': JSON.stringify({ name, version: '1.0.0', ...options }),
+    'index.js': index,
+  })
+  const prefix = t.testdir({
+    'package.json': JSON.stringify({ name: 'project', version: '1.0.0', workspaces: ['packages/*'] }),
+    packages: {
+      first: {
+        ...packageFiles('first', "module.exports = [require('shared'), require('bundle')]", {
+          dependencies: { bundle: '1.0.0', shared: '2.0.0', unbundled: '1.0.0' },
+          bundleDependencies: ['bundle', 'shared'],
+        }),
+        node_modules: {
+          shared: packageFiles('shared', 'module.exports = 2', { version: '2.0.0' }),
+        },
+      },
+      second: packageFiles('second',
+        "module.exports = [require('bundle'), require('another'), require('shared')]", {
+          dependencies: { bundle: '1.0.0', another: '1.0.0', shared: '1.0.0', unbundled: '1.0.0' },
+          optionalDependencies: { missing: '1.0.0' },
+          bundleDependencies: ['bundle', 'another', 'missing'],
+        }),
+      third: {
+        ...packageFiles('third', "module.exports = require('bundle')", {
+          dependencies: { bundle: '1.0.0', shared: '2.0.0' },
+          bundleDependencies: ['bundle'],
+        }),
+        node_modules: {
+          shared: packageFiles('shared', 'module.exports = 2', { version: '2.0.0' }),
+        },
+      },
+    },
+    standalone: {
+      ...packageFiles('standalone', "module.exports = require('shared')", {
+        dependencies: { shared: '2.0.0' },
+        bundleDependencies: ['shared'],
+      }),
+      node_modules: {
+        shared: packageFiles('shared', 'module.exports = 2', { version: '2.0.0' }),
+      },
+    },
+    node_modules: {
+      bundle: {
+        ...packageFiles('bundle', "module.exports = require('./lib/shared.js')", {
+          dependencies: { shared: '1.0.0' },
+        }),
+        lib: { 'shared.js': "module.exports = require('shared')" },
+      },
+      another: packageFiles('another', "module.exports = require('shared')", {
+        dependencies: { shared: '1.0.0' },
+      }),
+      shared: packageFiles('shared', 'module.exports = { version: 1 }'),
+      unbundled: packageFiles('unbundled', 'module.exports = 0'),
+    },
+  })
+  const names = ['first', 'second', 'third']
+  const workspaces = names.map(name => resolve(prefix, 'packages', name))
+  for (const path of workspaces) {
+    fs.symlinkSync(path, resolve(prefix, 'node_modules', basename(path)), 'junction')
+  }
+  class TestArborist extends Arborist {
+    constructor (options) {
+      super(options)
+      if (options.path === prefix) {
+        t.equal(options.ignoreExtension, true, 'reading the workspace tree respects ignoreExtension')
+      }
+    }
+  }
+
+  const [first, second] = workspaces
+  const before = fs.readFileSync(resolve(first, 'package.json'))
+  const destinations = names.map(name => resolve(me, `workspace-${name}`))
+  for (const [i, path] of workspaces.entries()) {
+    const fetcher = new DirFetcher(`file:${path}`, {
+      Arborist: TestArborist, prefix, workspaces, ignoreScripts: true, ignoreExtension: true,
+    })
+    await fetcher.extract(destinations[i])
+    t.notOk(fs.existsSync(resolve(destinations[i], 'node_modules/unbundled')))
+  }
+  t.same(require(destinations[0]), [2, { version: 1 }], 'the hoisted bundle keeps its version of shared')
+  const [fromBundle, fromAnother, fromDirect] = require(destinations[1])
+  t.same(fromBundle, { version: 1 }, 'another workspace can pack the same hoisted bundle')
+  t.equal(fromBundle, fromAnother, 'bundles in one tarball share a hoisted dependency')
+  t.equal(fromBundle, fromDirect, 'a required transitive bundle can share a direct dependency')
+  t.notOk(fs.existsSync(resolve(destinations[2], 'node_modules/shared')),
+    'an unbundled direct dependency is not shadowed by a bundled transitive version')
+  t.same(require(destinations[2]), { version: 1 }, 'the selected bundle still gets its own version')
+  t.same(fs.readFileSync(resolve(first, 'package.json')), before)
+  t.notOk(fs.existsSync(resolve(second, 'node_modules')), 'packing leaves the original workspace intact')
+
+  const standalone = resolve(prefix, 'standalone')
+  const fetcher = new DirFetcher(`file:${standalone}`, {
+    Arborist, prefix, workspaces: [...workspaces, standalone], ignoreScripts: true,
+  })
+  const standaloneDest = resolve(me, 'standalone')
+  await fetcher.extract(standaloneDest)
+  t.equal(require(standaloneDest), 2, 'a directory outside the installed workspace keeps its bundle')
+})
