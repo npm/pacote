@@ -58,7 +58,7 @@
     "npm-package-arg": "^14.0.0",
     "npm-packlist": "^11.3.2",
     "npm-pick-manifest": "^12.0.0",
-    "npm-registry-fetch": "^20.0.1",
+    "npm-registry-fetch": "^20.0.2",
     "proc-log": "^7.0.0",
     "sigstore": "^5.0.0",
     "ssri": "^14.0.0",
