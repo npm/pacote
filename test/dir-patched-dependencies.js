@@ -57,3 +57,16 @@ t.test('falls back to default formatting for a minified package.json', async t =
   t.notMatch(packed, /patchedDependencies/, 'patchedDependencies stripped from a minified manifest')
   t.match(packed, /"name":\s*"min"/, 'the rest of the manifest still ships')
 })
+
+t.test('strips patchedDependencies when package.json has another hard link', async t => {
+  const original = JSON.stringify({
+    name: 'linked', version: '1.0.0', patchedDependencies: { 'abbrev@2.0.0': 'patches/a.patch' },
+  }, null, 2) + '\n'
+  const dir = t.testdir({ 'package.json': original, 'index.js': 'x\n', patches: { 'a.patch': 'p\n' } })
+  fs.linkSync(resolve(dir, 'package.json'), resolve(dir, 'copy.json'))
+  const f = new DirFetcher(`file:${dir}`, { tree: await loadActual(dir) })
+  const out = resolve(me, 'linked')
+  await f.extract(out)
+  t.notMatch(fs.readFileSync(resolve(out, 'package.json'), 'utf8'), /patchedDependencies/, 'stripped')
+  t.equal(fs.readFileSync(resolve(out, 'copy.json'), 'utf8'), original, 'the other link is packed as it is')
+})
