@@ -219,12 +219,12 @@ t.test('extract', t => {
                 'cache',
                 /file:test\/fixtures\/abbrev-1.1.1.tgz.*(cache hit)/,
               ],
-              ['warn', 'tar', 'zlib: incorrect header check'],
+              ['warn', 'tar', 'incorrect header check'],
               [
                 'silly',
                 'tar',
                 {
-                  message: 'zlib: incorrect header check',
+                  message: 'incorrect header check',
                   errno: Number,
                   code: 'Z_DATA_ERROR',
                   recoverable: false,
@@ -252,12 +252,12 @@ t.test('extract', t => {
                 'cache',
                 /file:test\\fixtures\\abbrev-1.1.1.tgz.*(cache hit)/,
               ],
-              ['warn', 'tar', 'zlib: incorrect header check'],
+              ['warn', 'tar', 'incorrect header check'],
               [
                 'silly',
                 'tar',
                 {
-                  message: 'zlib: incorrect header check',
+                  message: 'incorrect header check',
                   errno: Number,
                   code: 'Z_DATA_ERROR',
                   recoverable: false,
@@ -616,4 +616,53 @@ t.test('replace opts always', t => {
   })
   t.equal(f.replaceRegistryHost, 'always')
   t.end()
+})
+
+t.test('extract reads the tarball to its end when tar stops while a read waits', async t => {
+  // tar 8 can stop at the end of the archive while its gzip feed waits for
+  // the next chunk of the tarball. That read keeps a 'data' listener. The
+  // tarball must still be read to its end when more bytes come after that.
+  const tar = require('tar')
+  let more
+  const FileFetcherMocked = t.mock('../lib/file.js', {
+    tar: {
+      ...tar,
+      extract: async ({ input }) => {
+        const it = input[Symbol.asyncIterator]()
+        await it.next()
+        // a read that waits when tar stops
+        it.next()
+        await it.return()
+        setImmediate(more)
+      },
+    },
+  })
+  const _ = require('../lib/util/protected.js')
+  class ChunkFetcher extends FileFetcherMocked {
+    get [_.cacheFetches] () {
+      return false
+    }
+
+    [_.tarballFromResolved] () {
+      const stream = new Minipass()
+      stream.write(Buffer.from('archive'))
+      // bytes after the end of the archive, after tar has stopped
+      more = () => {
+        stream.write(Buffer.from('after the archive'))
+        stream.write(Buffer.from('more after the archive'))
+        stream.end()
+      }
+      return stream
+    }
+  }
+  const f = new ChunkFetcher(abbrevspec, { cache })
+  f.package = { name: 'abbrev' }
+  let timer
+  const hang = new Promise(res => {
+    timer = setTimeout(() => res('hang'), 5000)
+  })
+  const res = await Promise.race([f.extract(resolve(me, 'read-to-end')), hang])
+  clearTimeout(timer)
+  t.not(res, 'hang', 'the extraction does not hang')
+  t.match(res, { integrity: /^sha512-/ }, 'the integrity of all the bytes is known')
 })
