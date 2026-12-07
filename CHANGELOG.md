@@ -1,5 +1,9 @@
 # Changelog
 
+## [22.0.3](https://github.com/npm/pacote/compare/v22.0.2...v22.0.3) (2026-12-07)
+### Bug Fixes
+* [`d61072d`](https://github.com/npm/pacote/commit/d61072dc501e490a9427d4600586a9daaf3b193e) [#536](https://github.com/npm/pacote/pull/536) pass ignoreExtension to the Arborist used to pack directories (#536) (@PCTEJA, @PCTEJA)
+
 ## [22.0.2](https://github.com/npm/pacote/compare/v22.0.1...v22.0.2) (2026-12-02)
 ### Dependencies
 * [`61252cd`](https://github.com/npm/pacote/commit/61252cde1313f5690fe45ec0cb65ff8bc7e10601) [#547](https://github.com/npm/pacote/pull/547) `npm-registry-fetch@20.0.2` (@jeffkl)
