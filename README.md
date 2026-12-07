@@ -117,6 +117,7 @@ Options object is cloned, and mutated along the way to add integrity, resolved, 
 * `resolved` Shortcut for looking up resolved values.  Should be specified if known.
 * `integrity` Expected integrity of fetched package tarball.
   If specified, tarballs with mismatched integrity values will raise an `EINTEGRITY` error.
+  Integrity values from registry metadata are only compared with it (a different digest for an algorithm they share raises `EINTEGRITY`), and are never added to it.
 * `umask` Permission mode mask for extracted files and directories.
   Defaults to `0o22`.
   See "Extracted File Modes" below.
@@ -143,6 +144,8 @@ Options object is cloned, and mutated along the way to add integrity, resolved, 
   This allows you to easily avoid hitting the registry multiple times (even just to validate the cache) for a given packument, since it is unlikely to change in the span of a single command.
 * `verifySignatures` A boolean that will make pacote verify the integrity signature of a manifest, if present.
   There must be a configured `_keys` entry in the config that is scoped to the registry the manifest is being fetched from.
+  The signature is checked against the integrity that the registry published.
+  If the `integrity` option is also specified, the digest that the tarball is checked against must be part of that signed integrity, or an `EINTEGRITYSIGNATURE` error is raised.
 * `verifyAttestations` A boolean that will make pacote verify Sigstore attestations, if present.
   There must be a configured `_keys` entry in the config that is scoped to the registry the manifest is being fetched from.
 * `tufCache` Where to store metadata/target files when retrieving the package attestation key material via TUF.
@@ -216,6 +219,7 @@ In addition to the common `package.json` fields, manifests include:
 * `manifest._resolved` The tarball url or file path where the package artifact can be found.
 * `manifest._from` A normalized form of the spec passed in as an argument.
 * `manifest._integrity` The integrity value for the package artifact.
+  When the `integrity` option is specified, this is that value, and the registry's values are only available in `manifest.dist`.
 * `manifest._id` The canonical spec of this package version: name@version.
 * `manifest.dist` Registry manifests (those included in a packument) have a `dist` object.
   Only `tarball` is required, though at least one of `shasum` or `integrity` is almost always present.
@@ -224,9 +228,9 @@ In addition to the common `package.json` fields, manifests include:
       (Copied by Pacote to `manifest._resolved`.)
     * `integrity` The integrity SRI string for the artifact.
       This may not be present for older packages on the npm registry.
-      (Copied by Pacote to `manifest._integrity`.)
+      (Copied by Pacote to `manifest._integrity` unless the `integrity` option is specified.)
     * `shasum` Legacy integrity value.  Hexadecimal-encoded sha1 hash.
-      (Converted to an SRI string and copied by Pacote to `manifest._integrity` when `dist.integrity` is not present.)
+      (Converted to an SRI string and copied by Pacote to `manifest._integrity` when `dist.integrity` is not present and the `integrity` option is not specified.)
     * `fileCount` Number of files in the tarball.
     * `unpackedSize` Size on disk of the package when unpacked.
     * `signatures` Signatures of the shasum.
