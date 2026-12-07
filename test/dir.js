@@ -120,10 +120,15 @@ t.test('missing dir cannot be packed', async t => {
 })
 
 t.test('when read fails', async t => {
-  const read = fs.read
-  t.teardown(() => fs.read = read)
+  // tar reads each file through a FileHandle of fs.promises.open
+  const open = fs.promises.open
+  t.teardown(() => fs.promises.open = open)
   const poop = new Error('poop')
-  fs.read = (...args) => setTimeout(() => args[args.length - 1](poop))
+  fs.promises.open = async (...args) => {
+    const handle = await open(...args)
+    handle.read = () => Promise.reject(poop)
+    return handle
+  }
   const f = new DirFetcher(preparespec, { tree: await loadActual() })
   return t.rejects(f.extract(me + '/nope'), poop)
 })
