@@ -230,3 +230,14 @@ t.test('with prepare script and ignoreScripts true', async t => {
   await f.extract(me + '/prepare-ignore')
   t.ok(!shouldNotBePopulated)
 })
+
+t.test('a listed file that does not exist fails the pack', async t => {
+  const DirFetcherMissing = t.mock('../lib/dir.js', {
+    'npm-packlist': async () => ['package.json', 'does-not-exist.js'],
+  })
+  const f = new DirFetcherMissing(abbrevspec, { tree: await loadActual(abbrev) })
+  await t.rejects(f.extract(resolve(me, 'missing-file')), {
+    code: 'ENOENT',
+    tarCode: 'TAR_ENTRY_ERROR',
+  })
+})
