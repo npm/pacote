@@ -606,6 +606,9 @@ t.test('pass hosted auth to tarball downloads', async t => {
   t.equal(withAuth.headers['X-Test'], '1')
   t.equal(opts.headers.Authorization, 'Bearer old', 'does not mutate caller opts')
 
+  const usernameOnly = GitFetcher.tarballOpts({ auth: 'token' }, opts)
+  t.equal(usernameOnly.headers.authorization, `Basic ${Buffer.from('token:').toString('base64')}`)
+
   const withoutAuth = GitFetcher.tarballOpts({}, opts)
   t.equal(withoutAuth, opts)
 })
