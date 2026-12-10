@@ -85,6 +85,25 @@ t.test('snapshot the npmInstallCmd and npmInstallConfig', async t => {
   t.matchSnapshot(yarn.npmCliConfig, 'yarn style cli config stuff')
 })
 
+t.test('prefer-offline and prefer-online are mutually exclusive', t => {
+  const both = new FileFetcher(abbrevspec, { preferOffline: true, preferOnline: true })
+  t.ok(both.npmCliConfig.includes('--prefer-offline=false'))
+  t.ok(both.npmCliConfig.includes('--prefer-online=true'))
+
+  const offline = new FileFetcher(abbrevspec, { preferOffline: true })
+  t.ok(offline.npmCliConfig.includes('--prefer-offline=true'))
+  t.ok(offline.npmCliConfig.includes('--prefer-online=false'))
+
+  const online = new FileFetcher(abbrevspec, { preferOnline: true })
+  t.ok(online.npmCliConfig.includes('--prefer-offline=false'))
+  t.ok(online.npmCliConfig.includes('--prefer-online=true'))
+
+  const neither = new FileFetcher(abbrevspec, {})
+  t.notOk(neither.npmCliConfig.includes('--prefer-offline=true'))
+  t.notOk(neither.npmCliConfig.includes('--prefer-online=true'))
+  t.end()
+})
+
 t.test('tarball data', async t => {
   const dataWithout = await new FileFetcher(abbrevspec, { cache }).tarball()
   t.equal(dataWithout.toString('hex'), fs.readFileSync(abbrev, 'hex'), 'without integrity')
