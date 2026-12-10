@@ -87,15 +87,15 @@ t.test('snapshot the npmInstallCmd and npmInstallConfig', async t => {
 
 t.test('prefer-offline and prefer-online are mutually exclusive', t => {
   const both = new FileFetcher(abbrevspec, { preferOffline: true, preferOnline: true })
-  t.notOk(both.npmCliConfig.includes('--prefer-offline=true'))
+  t.ok(both.npmCliConfig.includes('--prefer-offline=false'))
   t.ok(both.npmCliConfig.includes('--prefer-online=true'))
 
   const offline = new FileFetcher(abbrevspec, { preferOffline: true })
   t.ok(offline.npmCliConfig.includes('--prefer-offline=true'))
-  t.notOk(offline.npmCliConfig.includes('--prefer-online=true'))
+  t.ok(offline.npmCliConfig.includes('--prefer-online=false'))
 
   const online = new FileFetcher(abbrevspec, { preferOnline: true })
-  t.notOk(online.npmCliConfig.includes('--prefer-offline=true'))
+  t.ok(online.npmCliConfig.includes('--prefer-offline=false'))
   t.ok(online.npmCliConfig.includes('--prefer-online=true'))
 
   const neither = new FileFetcher(abbrevspec, {})
