@@ -1,5 +1,9 @@
 # Changelog
 
+## [20.0.2](https://github.com/npm/pacote/compare/v20.0.1...v20.0.2) (2026-12-10)
+### Bug Fixes
+* [`4035659`](https://github.com/npm/pacote/commit/4035659b2d9a25a9b375159eec3fdd9c8990d5ef) [#541](https://github.com/npm/pacote/pull/541) avoid ReDoS in addGitSha committish stripping (backport v20) (#541) (@reggi, Michael Smith, @Copilot)
+
 ## [20.0.1](https://github.com/npm/pacote/compare/v20.0.0...v20.0.1) (2026-03-06)
 ### Dependencies
 * [`f8e2931`](https://github.com/npm/pacote/commit/f8e29319e98311ea694379862a7aa6238da581f5) [#461](https://github.com/npm/pacote/pull/461) `tar@7.5.10`
