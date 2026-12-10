@@ -641,6 +641,133 @@ t.test('rejects a damaged gzip tarball with no integrity to check', async t => {
   t.equal(require(resolve(dir, 'intact/package.json')).name, 'abbrev')
 })
 
+t.test('retries a damaged gzip tarball without keeping its integrity', async t => {
+  const good = fs.readFileSync(abbrev)
+  const bad = Buffer.from(good)
+  bad[bad.length - 8] ^= 0xff
+  const _ = require('../lib/util/protected.js')
+  for (const [label, opts] of [
+    ['uncached', {}],
+    ['cached', { cache: resolve(me, 'gzip-retry-cache') }],
+  ]) {
+    let attempts = 0
+    class RetryFileFetcher extends FileFetcher {
+      [_.tarballFromResolved] () {
+        const stream = new Minipass()
+        setImmediate(() => stream.end(attempts++ === 0 ? bad : good))
+        return stream
+      }
+    }
+    const f = new RetryFileFetcher(abbrevspec, opts)
+    const res = await f.extract(resolve(me, `gzip-retry-${label}`))
+    t.equal(attempts, 2, `${label}: retried once`)
+    t.equal(
+      res.integrity,
+      require('ssri').fromData(good).toString(),
+      `${label}: integrity of successful tarball`
+    )
+  }
+})
+
+t.test('stops reading a tarball after a gzip error', async t => {
+  const _ = require('../lib/util/protected.js')
+  const invalidGzip = Buffer.from([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3, 0xff, 0xff])
+  let yielded = 0
+  let source
+  class SlowFileFetcher extends FileFetcher {
+    [_.tarballFromResolved] () {
+      source = require('node:stream').Readable.from((async function * () {
+        yield invalidGzip
+        for (let i = 0; i < 80; i++) {
+          await new Promise(done => setTimeout(done, 20))
+          yielded++
+          yield Buffer.alloc(1024)
+        }
+      })())
+      return source
+    }
+  }
+  const f = new SlowFileFetcher(abbrevspec, {})
+  await t.rejects(f.extract(resolve(me, 'gzip-cancel')), { code: 'Z_DATA_ERROR' })
+  t.ok(source.destroyed, 'the source was cancelled')
+  await new Promise(done => setTimeout(done, 60))
+  const afterCancellation = yielded
+  await new Promise(done => setTimeout(done, 60))
+  t.equal(yielded, afterCancellation, 'the source stopped yielding data')
+  t.ok(yielded < 80, 'the rest of the source was not read')
+})
+
+t.test('does not duplicate source stream errors', async t => {
+  const _ = require('../lib/util/protected.js')
+  const er = new Error('source stream failed')
+  class ErrorFileFetcher extends FileFetcher {
+    get [_.cacheFetches] () {
+      return false
+    }
+
+    [_.tarballFromResolved] () {
+      const stream = new Minipass()
+      stream.hasIntegrityEmitter = true
+      stream[Symbol.asyncIterator] = () => ({
+        next: () => new Promise((resolveNext, reject) => {
+          setImmediate(() => {
+            stream.emit('error', er)
+            reject(er)
+          })
+        }),
+      })
+      return stream
+    }
+  }
+  const f = new ErrorFileFetcher(abbrevspec, {})
+  await t.rejects(f.extract(resolve(me, 'stream-error')), er)
+})
+
+t.test('does not emit cache errors after cancelling a source', async t => {
+  const cacacheModule = require('cacache')
+  const _ = require('../lib/util/protected.js')
+  const originalPutStream = cacacheModule.put.stream
+  let resolveCache
+  class CacheStream extends Minipass {
+    promise () {
+      return new Promise(complete => {
+        resolveCache = complete
+      })
+    }
+
+    destroy (er) {
+      if (!this.destroyed) {
+        this.emit('error', new Error('cache stream cancelled'))
+        resolveCache()
+      }
+      return super.destroy(er)
+    }
+  }
+  cacacheModule.put.stream = () => new CacheStream()
+  try {
+    class ErrorFileFetcher extends FileFetcher {
+      [_.tarballFromResolved] () {
+        const stream = new Minipass()
+        setImmediate(() => stream.emit('error', new Error('source stream failed')))
+        return stream
+      }
+    }
+    const f = new ErrorFileFetcher(abbrevspec, { cache })
+    await t.rejects(f.extract(resolve(me, 'cache-stream-error')), {
+      message: 'source stream failed',
+    })
+  } finally {
+    cacacheModule.put.stream = originalPutStream
+  }
+})
+
+t.test('does not decompress a tarball more than once', async t => {
+  const nested = require('node:zlib').gzipSync(fs.readFileSync(abbrev))
+  const dir = t.testdir({ 'nested.tgz': nested })
+  const f = new FileFetcher(`file:${resolve(dir, 'nested.tgz')}`, { cache })
+  await t.rejects(f.extract(resolve(dir, 'out')), { code: 'TAR_BAD_ARCHIVE' })
+})
+
 t.test('extracts an uncompressed tarball', async t => {
   const dir = t.testdir()
   const file = resolve(dir, 'abbrev.tar')
@@ -648,6 +775,35 @@ t.test('extracts an uncompressed tarball', async t => {
   const f = new FileFetcher(`file:${file}`, { cache: resolve(dir, 'cache') })
   await f.extract(resolve(dir, 'out'))
   t.equal(require(resolve(dir, 'out/package.json')).name, 'abbrev')
+})
+
+t.test('extracts an uncompressed tarball with its first byte split', async t => {
+  const _ = require('../lib/util/protected.js')
+  const dir = t.testdir()
+  const data = require('node:zlib').gunzipSync(fs.readFileSync(abbrev))
+  class SplitFileFetcher extends FileFetcher {
+    get [_.cacheFetches] () {
+      return false
+    }
+
+    [_.tarballFromResolved] () {
+      const stream = new Minipass()
+      stream.write(data.subarray(0, 1))
+      stream.end(data.subarray(1))
+      return stream
+    }
+  }
+  const f = new SplitFileFetcher(abbrevspec, { cache: false })
+  await f.extract(resolve(dir, 'out'))
+  t.equal(require(resolve(dir, 'out/package.json')).name, 'abbrev')
+})
+
+t.test('rejects a one-byte uncompressed tarball', async t => {
+  const dir = t.testdir()
+  const file = resolve(dir, 'short.tar')
+  fs.writeFileSync(file, Buffer.from([0]))
+  const f = new FileFetcher(`file:${file}`, { cache: resolve(dir, 'cache') })
+  await t.rejects(f.extract(resolve(dir, 'out')), { code: 'TAR_BAD_ARCHIVE' })
 })
 
 t.test('extract does not hang on data after the end of the gzip stream', async t => {
