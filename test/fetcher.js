@@ -8,6 +8,7 @@ const npa = require('npm-package-arg')
 const Fetcher = require('../lib/fetcher.js')
 // we actually use a file fetcher for this, because we need implementations
 const FileFetcher = require('../lib/file.js')
+const _ = require('../lib/util/protected.js')
 const abbrevMani = require('./fixtures/abbrev-manifest-min.json')
 const cleanSnapshot = require('./helpers/clean-snapshot.js')
 const scriptMode = require('./helpers/script-mode.js')
@@ -362,13 +363,8 @@ t.test('extract', t => {
                 'warn',
                 'tarball',
                 'tarball data for file:test/fixtures/abbrev-1.1.1.tgz ' +
-                '(sha512-0) seems to be corrupted. Trying again.',
-              ],
-              [
-                'warn',
-                'tarball',
-                'tarball data for file:test/fixtures/abbrev-1.1.1.tgz ' +
-                '(sha512-0) seems to be corrupted. Trying again.',
+                '(sha512-0) seems to be corrupted. Not trying again, ' +
+                'because some of its files were already extracted.',
               ],
             ], 'got expected logs')
           } else {
@@ -460,6 +456,91 @@ t.test('extract into folder that already has a package in it', async t => {
   ]
   present.forEach(f =>
     t.ok(fs.statSync(dir + '/' + f), 'still have file at ' + f))
+})
+
+// the first attempt to fetch the tarball runs the script, and the next ones
+// get the abbrev tarball. nothing is cached, so the extractor gets the data
+// as soon as it is written.
+class ScriptedFetcher extends FileFetcher {
+  constructor (script) {
+    super(abbrevspec, {
+      cache: resolve(me, 'scripted-cache'),
+      integrity: abbrevMani._integrity,
+    })
+    this.script = script
+    this.attempts = 0
+    this.unpacks = []
+  }
+
+  get [_.cacheFetches] () {
+    return false
+  }
+
+  [_.tarballFromResolved] () {
+    const stream = new Minipass()
+    stream.hasIntegrityEmitter = true
+    // keep track of the entries that each attempt's extractor accepts, and of
+    // when it is done writing them
+    const pipe = stream.pipe.bind(stream)
+    stream.pipe = extractor => {
+      const unpack = { entries: 0 }
+      extractor.on('entry', () => unpack.entries++)
+      unpack.done = new Promise(res => extractor.once('end', res))
+      this.unpacks.push(unpack)
+      return pipe(extractor)
+    }
+    const attempt = this.attempts++
+    setImmediate(() => {
+      if (attempt) {
+        stream.end(fs.readFileSync(abbrev))
+      } else {
+        this.script(stream)
+      }
+    })
+    return stream
+  }
+}
+
+t.test('do not try again after files were extracted', async t => {
+  const data = fs.readFileSync(abbrev)
+  const scripts = {
+    EINTEGRITY: stream => {
+      stream.write(data)
+      stream.emit('error', Object.assign(new Error('bad data'), { code: 'EINTEGRITY' }))
+      stream.end()
+    },
+    // a complete gzip member, followed by data that is not gzip
+    Z_DATA_ERROR: stream => {
+      stream.write(data)
+      stream.end('this is not gzip data')
+    },
+  }
+  for (const [code, script] of Object.entries(scripts)) {
+    const f = new ScriptedFetcher(script)
+    // not in a t.testdir(), because files are still written after the failure
+    await t.rejects(f.extract(resolve(me, `no-retry-${code}`)), { code })
+    t.equal(f.attempts, 1, `did not try again after ${code}`)
+  }
+})
+
+t.test('ignore entries that arrive after a tarball failed', async t => {
+  // bin-good.tgz has a script.js file, and abbrev does not
+  const data = fs.readFileSync(resolve(__dirname, 'fixtures/bin-good.tgz'))
+  const f = new ScriptedFetcher(stream => {
+    // the gzip header alone does not contain any entries
+    stream.write(data.subarray(0, 10))
+    stream.emit('error', Object.assign(new Error('bad data'), { code: 'EINTEGRITY' }))
+    stream.end(data.subarray(10))
+  })
+  const dest = resolve(me, 'late-entries')
+  await f.extract(dest)
+  // anything the failed attempt extracted is written once its extractor ends
+  await f.unpacks[0].done
+  t.equal(f.attempts, 2, 'tried again')
+  t.equal(f.unpacks[0].entries, 0, 'ignored the entries of the failed tarball')
+  t.notOk(fs.existsSync(resolve(dest, 'script.js')), 'did not extract the failed tarball')
+  const pkg = JSON.parse(fs.readFileSync(resolve(dest, 'package.json'), 'utf8'))
+  t.equal(pkg.name, 'abbrev', 'extracted the next tarball')
 })
 
 t.test('a non-retriable cache error', t => {
