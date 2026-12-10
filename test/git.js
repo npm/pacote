@@ -612,6 +612,9 @@ t.test('pass hosted auth to tarball downloads', async t => {
   const malformed = GitFetcher.tarballOpts({ auth: 'user:pa%ss' }, opts)
   t.equal(malformed, opts, 'malformed percent escapes fall back to anonymous opts')
 
+  const gitlab = GitFetcher.tarballOpts({ type: 'gitlab', auth: 'user:pass' }, opts)
+  t.equal(gitlab, opts, 'GitLab REST archive auth is preserved by the caller')
+
   const withoutAuth = GitFetcher.tarballOpts({}, opts)
   t.equal(withoutAuth, opts)
 })
