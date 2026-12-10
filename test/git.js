@@ -597,6 +597,18 @@ t.test('extract from tarball from hosted git service', { skip: isWindows && 'pos
     }
   })
 
+t.test('pass hosted auth to tarball downloads', async t => {
+  const auth = 'user:pass'
+  const opts = { headers: { 'x-test': '1' } }
+  const withAuth = GitFetcher.tarballOpts({ auth }, opts)
+  t.equal(withAuth.headers.authorization, `Basic ${Buffer.from(auth).toString('base64')}`)
+  t.equal(withAuth.headers['x-test'], '1')
+  t.equal(opts.headers.authorization, undefined, 'does not mutate caller opts')
+
+  const withoutAuth = GitFetcher.tarballOpts({}, opts)
+  t.equal(withoutAuth, opts)
+})
+
 t.test('include auth with hosted https when provided', { skip: isWindows && 'posix only' },
   async t => {
     const spec = `git+https://user:pass@127.0.0.1/repo`
