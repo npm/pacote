@@ -601,14 +601,15 @@ t.test('pass hosted auth to tarball downloads', async t => {
   const auth = 'user:to%6ben'
   const opts = { headers: { 'X-Test': '1', Authorization: 'Bearer old' } }
   const withAuth = GitFetcher.tarballOpts({ auth }, opts)
-  t.equal(withAuth.headers.authorization, `Basic ${Buffer.from('user:token').toString('base64')}`)
+  t.equal(withAuth.forceAuth.auth, Buffer.from('user:token').toString('base64'))
+  t.equal(withAuth.headers.authorization, undefined)
   t.equal(withAuth.replaceRegistryHost, 'never', 'keeps auth on the hosted origin')
   t.equal(withAuth.headers.Authorization, undefined)
   t.equal(withAuth.headers['X-Test'], '1')
   t.equal(opts.headers.Authorization, 'Bearer old', 'does not mutate caller opts')
 
   const usernameOnly = GitFetcher.tarballOpts({ auth: 'token' }, opts)
-  t.equal(usernameOnly.headers.authorization, `Basic ${Buffer.from('token:').toString('base64')}`)
+  t.equal(usernameOnly.forceAuth.auth, Buffer.from('token:').toString('base64'))
 
   const malformed = GitFetcher.tarballOpts({ auth: 'user:pa%ss' }, opts)
   t.equal(malformed, opts, 'malformed percent escapes fall back to anonymous opts')
