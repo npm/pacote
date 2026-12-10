@@ -197,12 +197,15 @@ t.test('extract', t => {
     .then(check('cached'))
     .then(() => {
       // test a bad cache entry
-      cacache.get.stream.byDigest = () => {
+      cacache.get.stream.byDigest = (_, integrity) => {
         const badstream = new Minipass()
         badstream.name = 'BAD STREAM'
         badstream.write(fs.readFileSync(abbrev))
         badstream.end('wrong content, not even a tarball ffs')
-        return badstream
+        // cacache checks the integrity of what it reads
+        const checked = require('ssri').integrityStream({ integrity })
+        badstream.on('error', er => checked.emit('error', er))
+        return badstream.pipe(checked)
       }
       const logs = []
       const onlog = (...l) => logs.push(l)
@@ -218,18 +221,6 @@ t.test('extract', t => {
               ['http',
                 'cache',
                 /file:test\/fixtures\/abbrev-1.1.1.tgz.*(cache hit)/,
-              ],
-              ['warn', 'tar', 'zlib: incorrect header check'],
-              [
-                'silly',
-                'tar',
-                {
-                  message: 'zlib: incorrect header check',
-                  errno: Number,
-                  code: 'Z_DATA_ERROR',
-                  recoverable: false,
-                  tarCode: 'TAR_ABORT',
-                },
               ],
               [
                 'warn',
@@ -251,18 +242,6 @@ t.test('extract', t => {
               ['http',
                 'cache',
                 /file:test\\fixtures\\abbrev-1.1.1.tgz.*(cache hit)/,
-              ],
-              ['warn', 'tar', 'zlib: incorrect header check'],
-              [
-                'silly',
-                'tar',
-                {
-                  message: 'zlib: incorrect header check',
-                  errno: Number,
-                  code: 'Z_DATA_ERROR',
-                  recoverable: false,
-                  tarCode: 'TAR_ABORT',
-                },
               ],
               [
                 'warn',
@@ -616,4 +595,170 @@ t.test('replace opts always', t => {
   })
   t.equal(f.replaceRegistryHost, 'always')
   t.end()
+})
+
+t.test('rejects a damaged gzip tarball with no integrity to check', async t => {
+  // data that does not compress, after the end of the archive, puts the gzip
+  // trailer well past the point where tar stops reading
+  const zlib = require('node:zlib')
+  const raw = zlib.gunzipSync(fs.readFileSync(abbrev))
+  const data = zlib.gzipSync(Buffer.concat([raw, require('node:crypto').randomBytes(1 << 18)]))
+  const badCrc = Buffer.from(data)
+  badCrc[badCrc.length - 6] ^= 0xff
+  const cases = {
+    'trailer cut off': [data.subarray(0, -4), { code: 'Z_BUF_ERROR' }],
+    'wrong crc': [badCrc, { code: 'Z_DATA_ERROR' }],
+  }
+  // read in small chunks, so that some arrive after tar stops reading
+  const fsm = require('fs-minipass')
+  const ChunkedFileFetcher = t.mock('../lib/file.js', {
+    'fs-minipass': {
+      ...fsm,
+      ReadStream: class extends fsm.ReadStream {
+        constructor (path) {
+          super(path, { readSize: 4096 })
+        }
+      },
+    },
+  })
+  // the cache write can finish after the rejection, so use the shared test dir
+  const dir = resolve(me, 'damaged-gzip')
+  fs.mkdirSync(dir, { recursive: true })
+  for (const [name, [tgz, expect]] of Object.entries(cases)) {
+    const file = resolve(dir, `${name.replace(/ /g, '-')}.tgz`)
+    fs.writeFileSync(file, tgz)
+    for (const [read, F] of [['whole', FileFetcher], ['chunked', ChunkedFileFetcher]]) {
+      const f = new F(`file:${file}`, { cache: resolve(dir, 'cache') })
+      await t.rejects(f.extract(resolve(dir, `${name}-${read}`)), expect, `${name}, ${read}`)
+    }
+  }
+
+  const file = resolve(dir, 'intact.tgz')
+  fs.writeFileSync(file, data)
+  const f = new ChunkedFileFetcher(`file:${file}`, { cache: resolve(dir, 'cache') })
+  const res = await f.extract(resolve(dir, 'intact'))
+  t.equal(res.integrity, require('ssri').fromData(data).toString(), 'integrity of the whole tarball')
+  t.equal(require(resolve(dir, 'intact/package.json')).name, 'abbrev')
+})
+
+t.test('extracts an uncompressed tarball', async t => {
+  const dir = t.testdir()
+  const file = resolve(dir, 'abbrev.tar')
+  fs.writeFileSync(file, require('node:zlib').gunzipSync(fs.readFileSync(abbrev)))
+  const f = new FileFetcher(`file:${file}`, { cache: resolve(dir, 'cache') })
+  await f.extract(resolve(dir, 'out'))
+  t.equal(require(resolve(dir, 'out/package.json')).name, 'abbrev')
+})
+
+t.test('extract does not hang on data after the end of the gzip stream', async t => {
+  // gzip ends by itself at data that is not gzip, which comes later in
+  // another chunk.  tar 7 extracts such a tarball.
+  const fsm = require('fs-minipass')
+  const ChunkedFileFetcher = t.mock('../lib/file.js', {
+    'fs-minipass': {
+      ...fsm,
+      ReadStream: class extends fsm.ReadStream {
+        constructor (path) {
+          super(path, { readSize: 1024 })
+        }
+      },
+    },
+  })
+  const dir = t.testdir({
+    'trailing.tgz': Buffer.concat([fs.readFileSync(abbrev), Buffer.alloc(4096)]),
+  })
+  const f = new ChunkedFileFetcher(`file:${resolve(dir, 'trailing.tgz')}`, { cache })
+  let timer
+  const hang = new Promise(res => {
+    timer = setTimeout(() => res('hang'), 5000)
+  })
+  const res = await Promise.race([f.extract(resolve(dir, 'out')), hang])
+  clearTimeout(timer)
+  t.not(res, 'hang', 'the extraction does not hang')
+  t.equal(require(resolve(dir, 'out/package.json')).name, 'abbrev')
+})
+
+t.test('extract reads the tarball to its end when tar stops while a read waits', async t => {
+  // tar can stop at the end of the archive while one of its reads waits for
+  // the next chunk.  That read pauses the input at the next chunk, so the
+  // rest must be read with another reader.  From npm/pacote#549.
+  const tar = require('tar')
+  let more
+  const FileFetcherMocked = t.mock('../lib/file.js', {
+    tar: {
+      ...tar,
+      extract: async ({ input }) => {
+        const it = input[Symbol.asyncIterator]()
+        await it.next()
+        // a read that waits when tar stops
+        it.next()
+        await it.return()
+        setImmediate(more)
+      },
+    },
+  })
+  const _ = require('../lib/util/protected.js')
+  class ChunkFetcher extends FileFetcherMocked {
+    get [_.cacheFetches] () {
+      return false
+    }
+
+    [_.tarballFromResolved] () {
+      const stream = new Minipass()
+      stream.write(Buffer.from('archive'))
+      // bytes after the end of the archive, after tar has stopped
+      more = () => {
+        stream.write(Buffer.from('after the archive'))
+        stream.write(Buffer.from('more after the archive'))
+        stream.end()
+      }
+      return stream
+    }
+  }
+  const f = new ChunkFetcher(abbrevspec, { cache })
+  f.package = { name: 'abbrev' }
+  let timer
+  const hang = new Promise(res => {
+    timer = setTimeout(() => res('hang'), 5000)
+  })
+  const res = await Promise.race([f.extract(resolve(me, 'read-to-end')), hang])
+  clearTimeout(timer)
+  t.not(res, 'hang', 'the extraction does not hang')
+  const all = Buffer.from('archiveafter the archivemore after the archive')
+  t.equal(res.integrity, require('ssri').fromData(all).toString(), 'the integrity of all the bytes')
+})
+
+t.test('checks the integrity of data after the end of the archive', async t => {
+  // tar stops at the end of the archive, and the rest of the tarball must
+  // still be checked.  From npm/pacote#550.
+  const good = fs.readFileSync(abbrev)
+  const dir = t.testdir({
+    'extra.tgz': Buffer.concat([good, require('node:zlib').gzipSync(Buffer.alloc(1024))]),
+  })
+  const f = new FileFetcher(`file:${resolve(dir, 'extra.tgz')}`, {
+    cache: resolve(dir, 'cache'),
+    integrity: require('ssri').fromData(good),
+  })
+  await t.rejects(f.extract(resolve(dir, 'out')), { code: 'EINTEGRITY' })
+})
+
+t.test('extracts a tarball with data that compresses well', async t => {
+  // tar 8 limits the ratio of the size of the data to the size of the
+  // tarball to 1000 by default.  tar 7 had no limit.
+  const tar = require('tar')
+  const { Readable } = require('node:stream')
+  const zeros = new tar.WriteEntry({ path: 'package/zeros.bin', size: 1 << 25 }, (function * () {
+    for (let i = 0; i < 32; i++) {
+      yield new Uint8Array(1 << 20)
+    }
+  })())
+  const pkg = new tar.WriteEntry({ path: 'package/package.json' }, '{"name":"zeros","version":"1.0.0"}')
+  const tgz = Buffer.concat(
+    await Readable.fromWeb(tar.create({ gzip: { level: 9 } }, [pkg, zeros])).toArray()
+  )
+  t.ok(tgz.length * 1000 < (1 << 25), 'the ratio is more than 1000')
+  const dir = t.testdir({ 'zeros.tgz': tgz })
+  const f = new FileFetcher(`file:${resolve(dir, 'zeros.tgz')}`, { cache: resolve(dir, 'cache') })
+  await f.extract(resolve(dir, 'out'))
+  t.equal(fs.statSync(resolve(dir, 'out/zeros.bin')).size, 1 << 25)
 })
