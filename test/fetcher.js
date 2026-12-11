@@ -658,6 +658,25 @@ t.test('rejects a damaged gzip tarball with no integrity to check', async t => {
   t.equal(require(resolve(dir, 'intact/package.json')).name, 'abbrev')
 })
 
+t.test('rejects a gzip tarball damaged in the middle', async t => {
+  // zlib throws in the write of the damaged chunk while tar still writes a
+  // large file, and the stream that writes to zlib fails with the same error.
+  // The extraction must reject, not crash the process.
+  const tar = require('tar')
+  const { Readable } = require('node:stream')
+  const size = 1 << 24
+  const big = require('node:crypto').randomBytes(size)
+  const raw = Buffer.concat(await Readable.fromWeb(tar.create({}, [
+    new tar.WriteEntry({ path: 'package/package.json' }, '{"name":"big","version":"1.0.0"}'),
+    new tar.WriteEntry({ path: 'package/big.bin', size }, [big]),
+  ])).toArray())
+  const data = require('node:zlib').gzipSync(raw, { level: 1 })
+  data[Math.floor(data.length * 0.6)] ^= 0xff
+  const dir = t.testdir({ 'damaged.tgz': data })
+  const f = new FileFetcher(`file:${resolve(dir, 'damaged.tgz')}`, { cache: resolve(dir, 'cache') })
+  await t.rejects(f.extract(resolve(dir, 'out')), { code: 'Z_DATA_ERROR' })
+})
+
 t.test('retries a damaged gzip tarball without keeping its integrity', async t => {
   const good = fs.readFileSync(abbrev)
   const bad = Buffer.from(good)
