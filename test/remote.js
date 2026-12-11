@@ -14,6 +14,7 @@ const server = `http://localhost:${port}`
 t.cleanSnapshot = str => str.split('' + port).join('{PORT}')
 
 let abbrevIntegrity
+let onSlowResponseClose
 const requestLog = []
 t.test('start server', t => {
   const data = fs.readFileSync(abbrev)
@@ -35,6 +36,16 @@ t.test('start server', t => {
       res.setHeader('content-length', nonTarData.length + 2048)
       res.write(nonTarData)
       res.end(Buffer.alloc(2048))
+    } else if (req.url === '/slow-gzip') {
+      res.setHeader('content-type', 'application/octet-stream')
+      res.write(Buffer.from([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3, 0xff, 0xff]))
+      const interval = setInterval(() => res.write(Buffer.alloc(1024)), 20)
+      const timeout = setTimeout(() => res.end(), 2000)
+      res.on('close', () => {
+        clearInterval(interval)
+        clearTimeout(timeout)
+        onSlowResponseClose?.()
+      })
     } else if (req.url === '/timeout') {
       res.statusCode = 200
       // your call is important to us
@@ -136,6 +147,26 @@ t.test('not a tarball', t => {
     code: 'TAR_BAD_ARCHIVE',
     message: 'Unrecognized archive format',
   })
+})
+
+t.test('cancels the response after a gzip error', async t => {
+  let responseClosed
+  const closed = new Promise(done => {
+    responseClosed = done
+  })
+  onSlowResponseClose = responseClosed
+  const f = new RemoteFetcher(`${server}/slow-gzip`, { cache })
+  await t.rejects(f.extract(me + '/slow-gzip'), { code: 'Z_DATA_ERROR' })
+  let timeout
+  const didClose = await Promise.race([
+    closed.then(() => true),
+    new Promise(done => {
+      timeout = setTimeout(() => done(false), 1000)
+    }),
+  ])
+  clearTimeout(timeout)
+  onSlowResponseClose = null
+  t.equal(didClose, true, 'the HTTP response body was cancelled')
 })
 
 t.test('get a timeout error from the http fetch', t => {
