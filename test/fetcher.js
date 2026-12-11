@@ -914,9 +914,10 @@ t.test('checks the integrity of data after the end of the archive', async t => {
   await t.rejects(f.extract(resolve(dir, 'out')), { code: 'EINTEGRITY' })
 })
 
-t.test('extracts a tarball with data that compresses well', async t => {
-  // tar 8 limits the ratio of the size of the data to the size of the
-  // tarball to 1000 by default.  tar 7 had no limit.
+t.test('rejects a gzip tarball that decompresses more than 1000 times its size', async t => {
+  // tar 7 (since 7.5.19) and tar 8 limit the ratio of the size of the data
+  // to the size of the tarball to 1000.  pacote decompresses gzip itself,
+  // and keeps that limit.
   const tar = require('tar')
   const { Readable } = require('node:stream')
   const zeros = new tar.WriteEntry({ path: 'package/zeros.bin', size: 1 << 25 }, (function * () {
@@ -931,6 +932,8 @@ t.test('extracts a tarball with data that compresses well', async t => {
   t.ok(tgz.length * 1000 < (1 << 25), 'the ratio is more than 1000')
   const dir = t.testdir({ 'zeros.tgz': tgz })
   const f = new FileFetcher(`file:${resolve(dir, 'zeros.tgz')}`, { cache: resolve(dir, 'cache') })
-  await f.extract(resolve(dir, 'out'))
-  t.equal(fs.statSync(resolve(dir, 'out/zeros.bin')).size, 1 << 25)
+  await t.rejects(f.extract(resolve(dir, 'out')), {
+    code: 'TAR_ABORT',
+    message: /^max decompression ratio exceeded: [\d.]+ > 1000$/,
+  })
 })
