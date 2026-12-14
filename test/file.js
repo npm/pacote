@@ -12,6 +12,42 @@ const cache = resolve(me, 'cache')
 const abbrev = resolve(__dirname, 'fixtures/abbrev-1.1.1.tgz')
 const abbrevspec = `file:${relative(process.cwd(), abbrev)}`
 
+t.test('cancelling extraction closes the local file before rejecting', async t => {
+  const _ = require('../lib/util/protected.js')
+  const failure = new Error('extraction stopped')
+  for (const cacheDir of [false, resolve(me, 'cancel-cache')]) {
+    let stop
+    const pending = new Promise((_resolve, reject) => {
+      stop = reject
+    })
+    const MockFetcher = t.mock('../lib/file.js', {
+      tar: { ...require('tar'), extract: () => pending },
+    })
+    let reader
+    let fd
+    class PausedFetcher extends MockFetcher {
+      [_.tarballFromResolved] () {
+        reader = super[_.tarballFromResolved]()
+        reader.once('data', () => {
+          reader.pause()
+          fd = reader.fd
+          stop(failure)
+        })
+        return reader
+      }
+    }
+    const f = new PausedFetcher(abbrevspec, { cache: cacheDir })
+    await t.rejects(f.extract(resolve(me, 'cancelled')), failure)
+    t.ok(reader.destroyed, 'reader destroyed')
+    // A cache write can reuse the descriptor number as soon as it closes.
+    t.ok(reader.closed, 'reader closed')
+    t.equal(reader.fd, null, 'descriptor released')
+    if (!cacheDir) {
+      t.throws(() => fs.fstatSync(fd), { code: 'EBADF' }, 'descriptor closed')
+    }
+  }
+})
+
 t.test('basic', async t => {
   const f = new FileFetcher(abbrevspec, { cache })
   t.same(f.types, ['file'])

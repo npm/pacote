@@ -116,23 +116,19 @@ t.test('tarballFile', t => {
   })
 
   t.test('fs read stream error', t => {
-    const fsm = require('fs-minipass')
-    const ReadStream = fsm.ReadStream
-    t.teardown(() => fsm.ReadStream = ReadStream)
-    fsm.ReadStream = class extends ReadStream {
-      emit (ev, data) {
-        if (ev === 'close') {
-          super.emit('error', new Error('poop'))
-        } else {
-          super.emit(ev, data)
-        }
-      }
-    }
+    const ErrorFileFetcher = t.mock('../lib/file.js', {
+      'node:fs': {
+        ...fs,
+        createReadStream: path => fs.createReadStream(path, {
+          fs: { ...fs, read: (...args) => args.pop()(new Error('poop')) },
+        }),
+      },
+    })
 
-    t.rejects(new FileFetcher(abbrevspec, { cache })
+    t.rejects(new ErrorFileFetcher(abbrevspec, { cache })
       .tarballFile(target + '/err.tgz'), { message: 'poop' }, 'tarballFile')
 
-    t.rejects(new FileFetcher(abbrevspec, { cache })
+    t.rejects(new ErrorFileFetcher(abbrevspec, { cache })
       .tarball(), { message: 'poop' }, 'tarball stream')
 
     t.end()
@@ -627,15 +623,10 @@ t.test('rejects a damaged gzip tarball with no integrity to check', async t => {
     'wrong crc': [badCrc, { code: 'Z_DATA_ERROR' }],
   }
   // read in small chunks, so that some arrive after tar stops reading
-  const fsm = require('fs-minipass')
   const ChunkedFileFetcher = t.mock('../lib/file.js', {
-    'fs-minipass': {
-      ...fsm,
-      ReadStream: class extends fsm.ReadStream {
-        constructor (path) {
-          super(path, { readSize: 4096 })
-        }
-      },
+    'node:fs': {
+      ...fs,
+      createReadStream: path => fs.createReadStream(path, { highWaterMark: 4096 }),
     },
   })
   // the cache write can finish after the rejection, so use the shared test dir
@@ -845,15 +836,10 @@ t.test('rejects a one-byte uncompressed tarball', async t => {
 t.test('extract does not hang on data after the end of the gzip stream', async t => {
   // gzip ends by itself at data that is not gzip, which comes later in
   // another chunk.  tar 7 extracts such a tarball.
-  const fsm = require('fs-minipass')
   const ChunkedFileFetcher = t.mock('../lib/file.js', {
-    'fs-minipass': {
-      ...fsm,
-      ReadStream: class extends fsm.ReadStream {
-        constructor (path) {
-          super(path, { readSize: 1024 })
-        }
-      },
+    'node:fs': {
+      ...fs,
+      createReadStream: path => fs.createReadStream(path, { highWaterMark: 1024 }),
     },
   })
   const dir = t.testdir({
