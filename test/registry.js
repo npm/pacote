@@ -80,6 +80,56 @@ t.teardown(() => {
   mockServer?.close()
 })
 
+t.test('closes a cached registry response before retrying extraction', async t => {
+  const http = require('node:http')
+  const { once } = require('node:events')
+  const good = fs.readFileSync(path.resolve(__dirname, 'fixtures/abbrev-1.1.1.tgz'))
+  const dir = t.testdir()
+  let requests = 0
+  let firstClosed = false
+  const server = http.createServer((req, res) => {
+    if (req.url === '/retry') {
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: 'retry',
+            version: '1.0.0',
+            dist: { tarball: `http://localhost:${server.address().port}/retry.tgz` },
+          },
+        },
+      }))
+      return
+    }
+    res.setHeader('cache-control', 'public, max-age=3600')
+    if (++requests === 1) {
+      res.once('close', () => {
+        firstClosed = !res.writableEnded
+      })
+      res.write(Buffer.from([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3, 0xff, 0xff]))
+    } else {
+      t.ok(firstClosed, 'first response was cancelled before the retry')
+      res.end(good)
+    }
+  })
+  server.listen(0)
+  t.teardown(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  await once(server, 'listening')
+  const f = new RegistryFetcher('retry', {
+    registry: `http://localhost:${server.address().port}/`,
+    cache: path.resolve(dir, 'cache'),
+    timeout: 2000,
+    fetchRetries: 0,
+    signal: new AbortController().signal,
+  })
+  await f.extract(path.resolve(dir, 'out'))
+  t.equal(requests, 2, 'retried once')
+})
+
 t.test('underscore, no tag or version', t => {
   const f = new RegistryFetcher('underscore', { registry, cache, fullReadJson: true })
 

@@ -74,3 +74,37 @@ t.test('strips a package.json that is a hard link to a file packed before it', a
   t.match(packed, /"name":\s*"linked"/, 'the rest of the manifest still ships')
   t.equal(fs.readFileSync(resolve(out, 'index.js'), 'utf8'), original, 'the other link is packed unchanged')
 })
+
+t.test('packs the stripped package.json with the header of the file on disk', async t => {
+  const { entries } = require('tar')
+  const header = async (tarball) => {
+    for await (const entry of entries(tarball)) {
+      if (entry.path === 'package/package.json') {
+        const { mode, mtime, uid, gid, uname, gname } = entry
+        return { mode, mtime, uid, gid, uname, gname }
+      }
+    }
+  }
+  for (const mode of [0o600, 0o755]) {
+    const manifest = { name: 'modes', version: '1.0.0' }
+    const dir = t.testdir({
+      patched: {
+        'package.json': JSON.stringify({
+          ...manifest,
+          patchedDependencies: { 'abbrev@2.0.0': 'patches/a.patch' },
+        }),
+        patches: { 'a.patch': 'p\n' },
+      },
+      plain: { 'package.json': JSON.stringify(manifest) },
+    })
+    const packed = {}
+    for (const name of ['patched', 'plain']) {
+      const path = resolve(dir, name)
+      fs.chmodSync(resolve(path, 'package.json'), mode)
+      const f = new DirFetcher(`file:${path}`, { tree: await loadActual(path) })
+      packed[name] = await header(await f.tarball())
+    }
+    t.same(packed.patched, packed.plain, `mode ${mode.toString(8)}: same header as the file`)
+    t.same(packed.patched.mtime, new Date('1985-10-26T08:15:00.000Z'), 'the fixed mtime')
+  }
+})

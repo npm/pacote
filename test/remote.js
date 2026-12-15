@@ -4,6 +4,7 @@ const http = require('node:http')
 const { resolve } = require('node:path')
 const ssri = require('ssri')
 const RemoteFetcher = require('../lib/remote.js')
+const cacheState = require('./fixtures/cache-state.js')
 
 const me = t.testdir()
 const cache = resolve(me, 'cache')
@@ -223,4 +224,154 @@ t.test('option replaceRegistryHost', rhTest => {
   })
 
   rhTest.end()
+})
+
+// a server of its own, so the tests do not share the fixed port
+const serve = async (t, handler) => {
+  const httpServer = http.createServer(handler)
+  httpServer.listen(0)
+  await require('node:events').once(httpServer, 'listening')
+  t.teardown(() => {
+    httpServer.closeAllConnections()
+    httpServer.close()
+  })
+  return `http://localhost:${httpServer.address().port}`
+}
+
+t.test('leaves nothing in the cache after a failed download', async t => {
+  const data = await cacheState.doubleGzip()
+  const url = await serve(t, (req, res) => {
+    res.setHeader('cache-control', 'max-age=432000')
+    if (req.url === '/redirect.tgz') {
+      res.writeHead(302, { location: '/archive.tgz?download=1' })
+      return res.end()
+    }
+    res.setHeader('content-length', data.length)
+    let offset = 0
+    const send = () => {
+      if (offset >= data.length) {
+        return res.end()
+      }
+      res.write(data.subarray(offset, offset += 1 << 16))
+      setTimeout(send, 5)
+    }
+    send()
+  })
+  const dir = t.testdir()
+  for (const [name, integrity] of [['unknown', undefined], ['known', ssri.fromData(data)]]) {
+    const cachePath = resolve(dir, `cache-${name}`)
+    const tarball = integrity ? 'archive.tgz?download=1' : 'redirect.tgz'
+    const f = new RemoteFetcher(`${url}/${tarball}`, { cache: cachePath, integrity })
+    await t.rejects(f.extract(resolve(dir, name)), { code: 'TAR_BAD_ARCHIVE' }, name)
+    t.same(await cacheState(cachePath), { tmp: [], entries: [], content: [], fds: [] },
+      `integrity ${name}: no temp files, entries, content or open files`)
+  }
+})
+
+t.test('aborts a download with the signal of the caller', async t => {
+  const data = fs.readFileSync(abbrev)
+  let onRequest
+  const url = await serve(t, (req, res) => {
+    res.setHeader('cache-control', 'max-age=432000')
+    res.setHeader('content-length', data.length)
+    res.write(data.subarray(0, 100))
+    // finish late, so a download that is not aborted succeeds
+    const finish = setTimeout(() => res.end(data.subarray(100)), 1000)
+    res.on('close', () => clearTimeout(finish))
+    onRequest?.()
+  })
+  // a signal of another implementation, as minipass-fetch accepts
+  const polyfill = () => {
+    const AbortSignal = class AbortSignal extends EventTarget {
+      aborted = false
+    }
+    const signal = new AbortSignal()
+    return {
+      signal,
+      abort: () => {
+        signal.aborted = true
+        signal.dispatchEvent(new Event('abort'))
+      },
+    }
+  }
+  const dir = t.testdir()
+  for (const cached of [true, false]) {
+    for (const [name, makeController] of [['native', () => new AbortController()], ['polyfill', polyfill]]) {
+      const controller = makeController()
+      onRequest = () => controller.abort()
+      const f = new RemoteFetcher(`${url}/${name}-${cached}.tgz`, {
+        ...(cached ? { cache: resolve(dir, `cache-${name}`) } : {}),
+        signal: controller.signal,
+      })
+      await t.rejects(f.extract(resolve(dir, `${name}-${cached}`)), { name: 'AbortError' },
+        `${name} signal, cache ${cached ? 'on' : 'off'}`)
+    }
+  }
+
+  onRequest = null
+  const aborted = polyfill()
+  aborted.abort()
+  await t.rejects(new RemoteFetcher(`${url}/aborted.tgz`, { signal: aborted.signal })
+    .extract(resolve(dir, 'aborted')), { name: 'AbortError' }, 'aborted before the request')
+})
+
+t.test('works with a signal of another implementation', async t => {
+  const AbortSignal = class AbortSignal extends EventTarget {
+    aborted = false
+  }
+  const f = new RemoteFetcher(`${server}/abbrev.tgz`, {
+    cache: resolve(t.testdir(), 'cache'),
+    signal: new AbortSignal(),
+  })
+  const result = await f.extract(resolve(me, 'polyfill-signal'))
+  t.equal(result.integrity, abbrevIntegrity.toString())
+})
+
+t.test('retries a complete response with a bad gzip trailer', async t => {
+  const data = fs.readFileSync(abbrev)
+  const bad = Buffer.from(data)
+  bad[bad.length - 8] ^= 0xff
+  const requests = {}
+  const url = await serve(t, (req, res) => {
+    requests[req.url] = (requests[req.url] || 0) + 1
+    if (/^\/(?:cached|uncached)-cache-control-/.test(req.url)) {
+      res.setHeader('cache-control', 'max-age=432000')
+    }
+    const body = requests[req.url] === 1 ? bad : data
+    res.setHeader('content-length', body.length)
+    res.end(body)
+  })
+  const dir = t.testdir()
+  for (const cached of [true, false]) {
+    for (const cacheControl of [true, false]) {
+      for (const integrity of [ssri.fromData(data), undefined]) {
+        const name = [
+          cached ? 'cached' : 'uncached',
+          cacheControl ? 'cache-control' : 'no-cache-control',
+          integrity ? 'integrity' : 'no-integrity',
+        ].join('-')
+        const f = new RemoteFetcher(`${url}/${name}.tgz`, {
+          ...(cached ? { cache: resolve(dir, `cache-${name}`) } : {}),
+          integrity,
+        })
+        await f.extract(resolve(dir, name))
+        t.equal(requests[`/${name}.tgz`], 2, `${name}: retried once`)
+        t.equal(require(resolve(dir, name, 'package.json')).name, 'abbrev', `${name}: extracted`)
+      }
+    }
+  }
+})
+
+t.test('discards a response that arrives after a cancellation', async t => {
+  const _ = require('../lib/util/protected.js')
+  const cachePath = resolve(t.testdir(), 'cache')
+  await new RemoteFetcher(`${server}/abbrev.tgz`, { cache: cachePath }).tarball()
+  // a cached response does not wait for the network, so it arrives even
+  // when the request is aborted
+  const stream = new RemoteFetcher(`${server}/abbrev.tgz`, { cache: cachePath })[_.tarballFromResolved]()
+  const data = []
+  stream.on('data', chunk => data.push(chunk))
+  stream[_.cancelStream]()
+  await new Promise(done => setTimeout(done, 100))
+  t.same(data, [], 'the response was not read')
 })
