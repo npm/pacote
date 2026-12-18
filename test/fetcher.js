@@ -115,27 +115,23 @@ t.test('tarballFile', t => {
     t.end()
   })
 
-  t.test('fs read stream error', t => {
-    const fsm = require('fs-minipass')
-    const ReadStream = fsm.ReadStream
-    t.teardown(() => fsm.ReadStream = ReadStream)
-    fsm.ReadStream = class extends ReadStream {
-      emit (ev, data) {
-        if (ev === 'close') {
-          super.emit('error', new Error('poop'))
-        } else {
-          super.emit(ev, data)
-        }
-      }
-    }
+  t.test('fs read stream error', async t => {
+    const ErrorFileFetcher = t.mock('../lib/file.js', {
+      'node:fs': {
+        ...fs,
+        createReadStream: (...args) => {
+          const stream = fs.createReadStream(...args)
+          stream.once('open', () => stream.destroy(new Error('poop')))
+          return stream
+        },
+      },
+    })
 
-    t.rejects(new FileFetcher(abbrevspec, { cache })
+    await t.rejects(new ErrorFileFetcher(abbrevspec, { cache })
       .tarballFile(target + '/err.tgz'), { message: 'poop' }, 'tarballFile')
 
-    t.rejects(new FileFetcher(abbrevspec, { cache })
+    await t.rejects(new ErrorFileFetcher(abbrevspec, { cache })
       .tarball(), { message: 'poop' }, 'tarball stream')
-
-    t.end()
   })
 
   t.test('fs write stream error', t => {
@@ -616,4 +612,584 @@ t.test('replace opts always', t => {
   })
   t.equal(f.replaceRegistryHost, 'always')
   t.end()
+})
+
+t.test('rejects a damaged gzip tarball with no integrity to check', async t => {
+  // data that does not compress, after the end of the archive, puts the gzip
+  // trailer well past the point where tar stops reading
+  const zlib = require('node:zlib')
+  const raw = zlib.gunzipSync(fs.readFileSync(abbrev))
+  const data = zlib.gzipSync(Buffer.concat([raw, require('node:crypto').randomBytes(1 << 18)]))
+  const badCrc = Buffer.from(data)
+  badCrc[badCrc.length - 6] ^= 0xff
+  const cases = {
+    'trailer cut off': [data.subarray(0, -4), { code: 'Z_BUF_ERROR' }],
+    'wrong crc': [badCrc, { code: 'Z_DATA_ERROR' }],
+  }
+  // read in small chunks, so that some arrive after tar stops reading
+  const ChunkedFileFetcher = t.mock('../lib/file.js', {
+    'node:fs': {
+      ...fs,
+      createReadStream: path => fs.createReadStream(path, { highWaterMark: 4096 }),
+    },
+  })
+  // the cache write can finish after the rejection, so use the shared test dir
+  const dir = resolve(me, 'damaged-gzip')
+  fs.mkdirSync(dir, { recursive: true })
+  for (const [name, [tgz, expect]] of Object.entries(cases)) {
+    const file = resolve(dir, `${name.replace(/ /g, '-')}.tgz`)
+    fs.writeFileSync(file, tgz)
+    for (const [read, F] of [['whole', FileFetcher], ['chunked', ChunkedFileFetcher]]) {
+      const f = new F(`file:${file}`, { cache: resolve(dir, 'cache') })
+      await t.rejects(f.extract(resolve(dir, `${name}-${read}`)), expect, `${name}, ${read}`)
+    }
+  }
+
+  const file = resolve(dir, 'intact.tgz')
+  fs.writeFileSync(file, data)
+  const f = new ChunkedFileFetcher(`file:${file}`, { cache: resolve(dir, 'cache') })
+  const res = await f.extract(resolve(dir, 'intact'))
+  t.equal(res.integrity, require('ssri').fromData(data).toString(), 'integrity of the whole tarball')
+  t.equal(require(resolve(dir, 'intact/package.json')).name, 'abbrev')
+})
+
+t.test('retries a damaged gzip tarball without keeping its integrity', async t => {
+  const good = fs.readFileSync(abbrev)
+  const bad = Buffer.from(good)
+  bad[bad.length - 8] ^= 0xff
+  const _ = require('../lib/util/protected.js')
+  for (const [label, opts] of [
+    ['uncached', {}],
+    ['cached', { cache: resolve(me, 'gzip-retry-cache') }],
+  ]) {
+    let attempts = 0
+    class RetryFileFetcher extends FileFetcher {
+      [_.tarballFromResolved] () {
+        const stream = new Minipass()
+        setImmediate(() => stream.end(attempts++ === 0 ? bad : good))
+        return stream
+      }
+    }
+    const f = new RetryFileFetcher(abbrevspec, opts)
+    const res = await f.extract(resolve(me, `gzip-retry-${label}`))
+    t.equal(attempts, 2, `${label}: retried once`)
+    t.equal(
+      res.integrity,
+      require('ssri').fromData(good).toString(),
+      `${label}: integrity of successful tarball`
+    )
+  }
+})
+
+t.test('closes the local tarball before rejecting extraction', async t => {
+  const tar = require('tar')
+  const dir = t.testdir()
+  const file = resolve(dir, 'local.tar')
+  fs.writeFileSync(file, Buffer.alloc(128 * 1024))
+  for (const useCache of [false, true]) {
+    await t.test(useCache ? 'cached' : 'uncached', async t => {
+      let reader
+      let fd
+      const er = new Error('extraction failed')
+      const pauseReader = stream => {
+        reader = stream
+        stream.once('data', () => {
+          fd = stream.fd
+          stream.pause()
+        })
+        return stream
+      }
+      const LocalFetcher = t.mock('../lib/file.js', {
+        'node:fs': {
+          ...fs,
+          createReadStream: path => pauseReader(fs.createReadStream(path, { highWaterMark: 1024 })),
+        },
+        tar: {
+          ...tar,
+          extract: async ({ input }) => {
+            await input[Symbol.asyncIterator]().next()
+            throw er
+          },
+        },
+      })
+      const f = new LocalFetcher(`file:${file}`, {
+        cache: useCache && resolve(dir, 'cache'),
+      })
+      await t.rejects(f.extract(resolve(dir, 'out')), er)
+      t.ok(reader.destroyed, 'reader was destroyed')
+      t.type(fd, 'number', 'reader opened the local file')
+      t.ok(reader.closed, 'file descriptor is closed')
+    })
+  }
+})
+
+t.test('stops reading a tarball after a gzip error', async t => {
+  const _ = require('../lib/util/protected.js')
+  const invalidGzip = Buffer.from([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3, 0xff, 0xff])
+  let yielded = 0
+  let source
+  class SlowFileFetcher extends FileFetcher {
+    [_.tarballFromResolved] () {
+      source = require('node:stream').Readable.from((async function * () {
+        yield invalidGzip
+        for (let i = 0; i < 80; i++) {
+          await new Promise(done => setTimeout(done, 20))
+          yielded++
+          yield Buffer.alloc(1024)
+        }
+      })())
+      return source
+    }
+  }
+  const f = new SlowFileFetcher(abbrevspec, {})
+  await t.rejects(f.extract(resolve(me, 'gzip-cancel')), { code: 'Z_DATA_ERROR' })
+  t.ok(source.destroyed, 'the source was cancelled')
+  await new Promise(done => setTimeout(done, 60))
+  const afterCancellation = yielded
+  await new Promise(done => setTimeout(done, 60))
+  t.equal(yielded, afterCancellation, 'the source stopped yielding data')
+  t.ok(yielded < 80, 'the rest of the source was not read')
+})
+
+t.test('does not duplicate source stream errors', async t => {
+  const _ = require('../lib/util/protected.js')
+  const er = new Error('source stream failed')
+  class ErrorFileFetcher extends FileFetcher {
+    get [_.cacheFetches] () {
+      return false
+    }
+
+    [_.tarballFromResolved] () {
+      const stream = new Minipass()
+      stream.hasIntegrityEmitter = true
+      stream[Symbol.asyncIterator] = () => ({
+        next: () => new Promise((resolveNext, reject) => {
+          setImmediate(() => {
+            stream.emit('error', er)
+            reject(er)
+          })
+        }),
+      })
+      return stream
+    }
+  }
+  const logs = []
+  const onlog = (...l) => logs.push(l)
+  process.on('log', onlog)
+  t.teardown(() => process.removeListener('log', onlog))
+  const f = new ErrorFileFetcher(abbrevspec, {})
+  await t.rejects(f.extract(resolve(me, 'stream-error')), er)
+  t.same(logs.filter(([, prefix]) => prefix === 'tar'), [], 'the source error was not logged by tar')
+})
+
+t.test('does not emit cache errors after cancelling a source', async t => {
+  const cacacheModule = require('cacache')
+  const _ = require('../lib/util/protected.js')
+  const originalPutStream = cacacheModule.put.stream
+  // cacache rejects the partial data of a cancelled source when it ends
+  class CacheStream extends Minipass {
+    #finish
+    #done = new Promise(finish => this.#finish = finish)
+    promise () {
+      return this.#done
+    }
+
+    end () {
+      setImmediate(() => {
+        this.emit('error', new Error('cache stream cancelled'))
+        this.#finish()
+      })
+      return this
+    }
+  }
+  cacacheModule.put.stream = () => new CacheStream()
+  try {
+    const errors = []
+    class ErrorFileFetcher extends FileFetcher {
+      [_.tarballFromResolved] () {
+        const source = new Minipass()
+        source.on('error', er => errors.push(er.message))
+        setImmediate(() => source.emit('error', new Error('source stream failed')))
+        return source
+      }
+    }
+    const f = new ErrorFileFetcher(abbrevspec, { cache })
+    await t.rejects(f.extract(resolve(me, 'cache-stream-error')), {
+      message: 'source stream failed',
+    })
+    t.same(errors, ['source stream failed'], 'the cache error was not emitted')
+  } finally {
+    cacacheModule.put.stream = originalPutStream
+  }
+})
+
+t.test('does not decompress a tarball more than once', async t => {
+  const zlib = require('node:zlib')
+  const raw = zlib.gunzipSync(fs.readFileSync(abbrev))
+  const dir = t.testdir({
+    'nested.tgz': zlib.gzipSync(fs.readFileSync(abbrev)),
+    'zstd-in-gzip.tgz': zlib.gzipSync(zlib.zstdCompressSync(raw)),
+    // npm-package-arg reads a .tgz name as a file
+    'plain-zstd.tgz': zlib.zstdCompressSync(raw),
+  })
+  for (const name of ['nested.tgz', 'zstd-in-gzip.tgz']) {
+    const f = new FileFetcher(`file:${resolve(dir, name)}`, { cache })
+    await t.rejects(f.extract(resolve(dir, name.replace(/\./g, '-'))),
+      { code: 'TAR_BAD_ARCHIVE' }, name)
+  }
+  const f = new FileFetcher(`file:${resolve(dir, 'plain-zstd.tgz')}`, { cache })
+  await f.extract(resolve(dir, 'zst'))
+  t.equal(require(resolve(dir, 'zst/package.json')).name, 'abbrev', 'extracts a zstd tarball')
+})
+
+t.test('extracts an uncompressed tarball', async t => {
+  const dir = t.testdir()
+  const file = resolve(dir, 'abbrev.tar')
+  fs.writeFileSync(file, require('node:zlib').gunzipSync(fs.readFileSync(abbrev)))
+  const f = new FileFetcher(`file:${file}`, { cache: resolve(dir, 'cache') })
+  await f.extract(resolve(dir, 'out'))
+  t.equal(require(resolve(dir, 'out/package.json')).name, 'abbrev')
+})
+
+t.test('extracts an uncompressed tarball with its first byte split', async t => {
+  const _ = require('../lib/util/protected.js')
+  const dir = t.testdir()
+  const data = require('node:zlib').gunzipSync(fs.readFileSync(abbrev))
+  class SplitFileFetcher extends FileFetcher {
+    get [_.cacheFetches] () {
+      return false
+    }
+
+    [_.tarballFromResolved] () {
+      const stream = new Minipass()
+      stream.write(data.subarray(0, 1))
+      stream.end(data.subarray(1))
+      return stream
+    }
+  }
+  const f = new SplitFileFetcher(abbrevspec, { cache: false })
+  await f.extract(resolve(dir, 'out'))
+  t.equal(require(resolve(dir, 'out/package.json')).name, 'abbrev')
+})
+
+t.test('rejects a one-byte uncompressed tarball', async t => {
+  const dir = t.testdir()
+  const file = resolve(dir, 'short.tar')
+  fs.writeFileSync(file, Buffer.from([0]))
+  const f = new FileFetcher(`file:${file}`, { cache: resolve(dir, 'cache') })
+  await t.rejects(f.extract(resolve(dir, 'out')), { code: 'TAR_BAD_ARCHIVE' })
+})
+
+t.test('extract does not hang on data after the end of the gzip stream', async t => {
+  // gzip ends by itself at data that is not gzip, which comes later in
+  // another chunk.  tar 7 extracts such a tarball.
+  const ChunkedFileFetcher = t.mock('../lib/file.js', {
+    'node:fs': {
+      ...fs,
+      createReadStream: path => fs.createReadStream(path, { highWaterMark: 1024 }),
+    },
+  })
+  const dir = t.testdir({
+    'trailing.tgz': Buffer.concat([fs.readFileSync(abbrev), Buffer.alloc(4096)]),
+  })
+  const f = new ChunkedFileFetcher(`file:${resolve(dir, 'trailing.tgz')}`, { cache })
+  let timer
+  const hang = new Promise(res => {
+    timer = setTimeout(() => res('hang'), 5000)
+  })
+  const res = await Promise.race([f.extract(resolve(dir, 'out')), hang])
+  clearTimeout(timer)
+  t.not(res, 'hang', 'the extraction does not hang')
+  t.equal(require(resolve(dir, 'out/package.json')).name, 'abbrev')
+})
+
+t.test('extract reads the tarball to its end when tar stops while a read waits', async t => {
+  // tar can stop at the end of the archive while one of its reads waits for
+  // the next chunk.  That read pauses the input at the next chunk, so the
+  // rest must be read with another reader.  From npm/pacote#549.
+  const tar = require('tar')
+  let more
+  const FileFetcherMocked = t.mock('../lib/file.js', {
+    tar: {
+      ...tar,
+      extract: async ({ input }) => {
+        const it = input[Symbol.asyncIterator]()
+        await it.next()
+        // a read that waits when tar stops
+        it.next()
+        await it.return()
+        setImmediate(more)
+      },
+    },
+  })
+  const _ = require('../lib/util/protected.js')
+  class ChunkFetcher extends FileFetcherMocked {
+    get [_.cacheFetches] () {
+      return false
+    }
+
+    [_.tarballFromResolved] () {
+      const stream = new Minipass()
+      stream.write(Buffer.from('archive'))
+      // bytes after the end of the archive, after tar has stopped
+      more = () => {
+        stream.write(Buffer.from('after the archive'))
+        stream.write(Buffer.from('more after the archive'))
+        stream.end()
+      }
+      return stream
+    }
+  }
+  const f = new ChunkFetcher(abbrevspec, { cache })
+  f.package = { name: 'abbrev' }
+  let timer
+  const hang = new Promise(res => {
+    timer = setTimeout(() => res('hang'), 5000)
+  })
+  const res = await Promise.race([f.extract(resolve(me, 'read-to-end')), hang])
+  clearTimeout(timer)
+  t.not(res, 'hang', 'the extraction does not hang')
+  const all = Buffer.from('archiveafter the archivemore after the archive')
+  t.equal(res.integrity, require('ssri').fromData(all).toString(), 'the integrity of all the bytes')
+})
+
+t.test('checks the integrity of data after the end of the archive', async t => {
+  // tar stops at the end of the archive, and the rest of the tarball must
+  // still be checked.  From npm/pacote#550.
+  const good = fs.readFileSync(abbrev)
+  const dir = t.testdir({
+    'extra.tgz': Buffer.concat([good, require('node:zlib').gzipSync(Buffer.alloc(1024))]),
+  })
+  const f = new FileFetcher(`file:${resolve(dir, 'extra.tgz')}`, {
+    cache: resolve(dir, 'cache'),
+    integrity: require('ssri').fromData(good),
+  })
+  await t.rejects(f.extract(resolve(dir, 'out')), { code: 'EINTEGRITY' })
+})
+
+t.test('ends tar input and waits for extraction to settle on source error', async t => {
+  const _ = require('../lib/util/protected.js')
+  const failure = Object.assign(new Error('source failed'), { code: 'EIO' })
+  const dir = t.testdir()
+  let source
+  let settled = false
+  const MockFileFetcher = t.mock('../lib/file.js', {
+    tar: {
+      ...require('tar'),
+      extract: async ({ input, cwd }) => {
+        const reader = input[Symbol.asyncIterator]()
+        await reader.next()
+        source.emit('error', failure)
+        await new Promise(done => setImmediate(done))
+        t.equal((await reader.next()).done, true, 'tar can still read EOF')
+        await fs.promises.writeFile(resolve(cwd, 'last-write'), 'complete')
+        settled = true
+      },
+    },
+  })
+  class FailingFetcher extends MockFileFetcher {
+    [_.tarballFromResolved] () {
+      source = new Minipass()
+      setImmediate(() => source.write(Buffer.from('archive')))
+      return source
+    }
+  }
+  const dest = resolve(dir, 'out')
+  await t.rejects(new FailingFetcher(abbrevspec, {}).extract(dest), failure)
+  t.ok(settled, 'the extractor finished before rejection')
+})
+
+t.test('rejects a gzip tarball above the decompression ratio limit', async t => {
+  const tar = require('tar')
+  const { Readable } = require('node:stream')
+  const zeros = new tar.WriteEntry({ path: 'package/zeros.bin', size: 1 << 25 }, (function * () {
+    for (let i = 0; i < 32; i++) {
+      yield new Uint8Array(1 << 20)
+    }
+  })())
+  const pkg = new tar.WriteEntry({ path: 'package/package.json' }, '{"name":"zeros","version":"1.0.0"}')
+  const tgz = Buffer.concat(
+    await Readable.fromWeb(tar.create({ gzip: { level: 9 } }, [pkg, zeros])).toArray()
+  )
+  t.ok(tgz.length * 1000 < (1 << 25), 'the ratio is more than 1000')
+  const dir = t.testdir({ 'zeros.tgz': tgz })
+  const f = new FileFetcher(`file:${resolve(dir, 'zeros.tgz')}`, { cache: resolve(dir, 'cache') })
+  await t.rejects(f.extract(resolve(dir, 'out')), {
+    code: 'TAR_ABORT',
+    message: /^max decompression ratio exceeded:/,
+  })
+})
+
+t.test('removes failed attempt output before retry', async t => {
+  const tar = require('tar')
+  const { Readable } = require('node:stream')
+  const { gzipSync } = require('node:zlib')
+  const _ = require('../lib/util/protected.js')
+  const dir = t.testdir({
+    node_modules: {
+      '.bin': { victim: 'another package' },
+      out: {
+        node_modules: {
+          existing: { 'keep.txt': 'keep' },
+          '@scope': { kept: { 'keep.txt': 'keep' } },
+        },
+      },
+    },
+  })
+  const dest = resolve(dir, 'node_modules/out')
+  const first = Buffer.concat(await Readable.fromWeb(tar.create({ gzip: true }, [
+    new tar.WriteEntry({ path: 'package/first-only.txt' }, 'discard'),
+    // the unverified package.json must not decide what is removed
+    new tar.WriteEntry({ path: 'package/package.json' },
+      '{"name":"retry","version":"1.0.0","bin":{"victim":"first-only.txt"}}'),
+    new tar.WriteEntry({ path: 'package/node_modules/added/a.txt' }, 'discard'),
+    new tar.WriteEntry({ path: 'package/node_modules/@scope/added/a.txt' }, 'discard'),
+    new tar.WriteEntry({ path: 'package/node_modules/@new/added/a.txt' }, 'discard'),
+  ])).toArray())
+  const bad = gzipSync('trailer')
+  bad[bad.length - 8] ^= 1
+  const good = Buffer.concat(await Readable.fromWeb(tar.create({ gzip: true }, [
+    new tar.WriteEntry({ path: 'package/package.json' }, '{"name":"retry","version":"1.0.0"}'),
+    new tar.WriteEntry({ path: 'package/node_modules/existing/add.txt' }, 'add'),
+  ])).toArray())
+  let finishFirst
+  let attempts = 0
+  const MockFileFetcher = t.mock('../lib/file.js', {
+    tar: {
+      ...tar,
+      extract: async (opts) => {
+        await tar.extract(opts)
+        if (attempts === 1) {
+          t.equal(fs.readFileSync(resolve(opts.cwd, 'first-only.txt'), 'utf8'), 'discard')
+          finishFirst()
+        }
+      },
+    },
+  })
+  class RetryFetcher extends MockFileFetcher {
+    [_.tarballFromResolved] () {
+      const stream = new Minipass()
+      if (++attempts === 1) {
+        setImmediate(() => stream.write(first))
+        finishFirst = () => stream.end(bad)
+      } else {
+        setImmediate(() => stream.end(good))
+      }
+      return stream
+    }
+  }
+  const f = new RetryFetcher(abbrevspec, { cache: resolve(dir, 'cache') })
+  await f.extract(dest)
+  t.equal(attempts, 2, 'retried once')
+  t.notOk(fs.existsSync(resolve(dest, 'first-only.txt')), 'failed attempt output was discarded')
+  t.notOk(fs.existsSync(resolve(dest, 'node_modules/added')), 'added dependency was removed')
+  t.notOk(fs.existsSync(resolve(dest, 'node_modules/@scope/added')), 'added scoped dependency was removed')
+  t.notOk(fs.existsSync(resolve(dest, 'node_modules/@new')), 'added scope was removed')
+  t.equal(fs.readFileSync(resolve(dir, 'node_modules/.bin/victim'), 'utf8'), 'another package',
+    'a bin of another package was not removed')
+  t.equal(require(resolve(dest, 'package.json')).name, 'retry')
+  t.equal(fs.readFileSync(resolve(dest, 'node_modules/existing/keep.txt'), 'utf8'), 'keep')
+  t.equal(fs.readFileSync(resolve(dest, 'node_modules/@scope/kept/keep.txt'), 'utf8'), 'keep')
+  t.equal(fs.readFileSync(resolve(dest, 'node_modules/existing/add.txt'), 'utf8'), 'add')
+})
+
+t.test('logs the error of the source, not the end of the tar input', async t => {
+  const _ = require('../lib/util/protected.js')
+  const tar = require('tar')
+  const { Readable } = require('node:stream')
+  const archive = Buffer.concat(await Readable.fromWeb(tar.create({}, [
+    new tar.WriteEntry({ path: 'package/a.txt' }, Buffer.alloc(64 * 1024, 'a')),
+  ])).toArray())
+  const failure = Object.assign(new Error('aborted'), { code: 'ECONNRESET' })
+  class ResetFetcher extends FileFetcher {
+    get [_.cacheFetches] () {
+      return false
+    }
+
+    [_.tarballFromResolved] () {
+      const stream = new Minipass()
+      setImmediate(() => {
+        stream.write(archive.subarray(0, 4096))
+        setImmediate(() => stream.emit('error', failure))
+      })
+      return stream
+    }
+  }
+  const logs = []
+  const onlog = (...l) => logs.push(l)
+  process.on('log', onlog)
+  t.teardown(() => process.removeListener('log', onlog))
+  await t.rejects(new ResetFetcher(abbrevspec, {}).extract(t.testdir()), failure)
+  t.same(logs.filter(([, prefix]) => prefix === 'tar'), [], 'tar logged nothing')
+})
+
+t.test('logs the gzip error of a truncated tarball', async t => {
+  const dir = t.testdir({
+    'truncated.tgz': fs.readFileSync(abbrev).subarray(0, -100),
+  })
+  const logs = []
+  const onlog = (...l) => logs.push(l)
+  process.on('log', onlog)
+  t.teardown(() => process.removeListener('log', onlog))
+  const f = new FileFetcher(`file:${resolve(dir, 'truncated.tgz')}`, {})
+  await t.rejects(f.extract(resolve(dir, 'out')), {
+    code: 'Z_BUF_ERROR',
+    message: 'zlib: unexpected end of file',
+    tarCode: 'TAR_ABORT',
+    recoverable: false,
+    cwd: resolve(dir, 'out'),
+  })
+  t.match(logs.filter(([level, prefix]) => level === 'warn' && prefix === 'tar'),
+    [['warn', 'tar', 'zlib: unexpected end of file']], 'logged the gzip error once')
+})
+
+t.test('leaves nothing in the cache after a failed local extraction', async t => {
+  const cacheState = require('./fixtures/cache-state.js')
+  const data = await cacheState.doubleGzip()
+  const dir = t.testdir({ 'double.tgz': data })
+  for (const [name, integrity] of [['unknown', undefined], ['known', require('ssri').fromData(data)]]) {
+    const cachePath = resolve(dir, `cache-${name}`)
+    const f = new FileFetcher(`file:${resolve(dir, 'double.tgz')}`, { cache: cachePath, integrity })
+    await t.rejects(f.extract(resolve(dir, name)), { code: 'TAR_BAD_ARCHIVE' }, name)
+    const { fds, ...files } = await cacheState(cachePath)
+    t.same(files, { tmp: [], entries: [], content: [] },
+      `integrity ${name}: no temp files, entries or content`)
+    t.same(fds, [], `integrity ${name}: no open files`, name === 'known' ? {
+      todo: 'cacache does not close the temp file of a write that fails its integrity check',
+    } : {})
+  }
+})
+
+t.test('extracts a gzip tarball whose first byte arrives alone', async t => {
+  const _ = require('../lib/util/protected.js')
+  const data = fs.readFileSync(abbrev)
+  const cases = {
+    gzip: [data, null],
+    'gzip in gzip': [require('node:zlib').gzipSync(data), { code: 'TAR_BAD_ARCHIVE' }],
+  }
+  const dir = t.testdir()
+  for (const [name, [tgz, error]] of Object.entries(cases)) {
+    for (const cached of [true, false]) {
+      class SplitFetcher extends FileFetcher {
+        [_.tarballFromResolved] () {
+          const stream = new Minipass()
+          setImmediate(() => {
+            stream.write(tgz.subarray(0, 1))
+            setImmediate(() => stream.end(tgz.subarray(1)))
+          })
+          return stream
+        }
+      }
+      const label = `${name}, cache ${cached ? 'on' : 'off'}`
+      const dest = resolve(dir, label.replace(/\W+/g, '-'))
+      const f = new SplitFetcher(abbrevspec, cached ? { cache: resolve(dir, 'cache') } : {})
+      if (error) {
+        await t.rejects(f.extract(dest), error, label)
+      } else {
+        const result = await f.extract(dest)
+        t.equal(result.integrity, require('ssri').fromData(data).toString(), `${label}: integrity`)
+        t.equal(require(resolve(dest, 'package.json')).name, 'abbrev', `${label}: extracted`)
+      }
+    }
+  }
 })

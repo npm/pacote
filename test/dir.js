@@ -120,12 +120,30 @@ t.test('missing dir cannot be packed', async t => {
 })
 
 t.test('when read fails', async t => {
-  const read = fs.read
-  t.teardown(() => fs.read = read)
+  const open = fs.promises.open
+  t.teardown(() => fs.promises.open = open)
   const poop = new Error('poop')
-  fs.read = (...args) => setTimeout(() => args[args.length - 1](poop))
+  fs.promises.open = async (...args) => {
+    const handle = await open(...args)
+    handle.read = async () => {
+      throw poop
+    }
+    return handle
+  }
   const f = new DirFetcher(preparespec, { tree: await loadActual() })
   return t.rejects(f.extract(me + '/nope'), poop)
+})
+
+t.test('a listed file that does not exist fails the pack', async t => {
+  // tar 8 only warns about it and packs the rest.  From npm/pacote#549.
+  const DirFetcherMissing = t.mock('../lib/dir.js', {
+    'npm-packlist': async () => ['package.json', 'does-not-exist.js'],
+  })
+  const f = new DirFetcherMissing(abbrevspec, { tree: await loadActual(abbrev) })
+  await t.rejects(f.extract(resolve(me, 'missing-file')), {
+    code: 'ENOENT',
+    tarCode: 'TAR_ENTRY_ERROR',
+  })
 })
 
 t.test('make bins executable', async t => {
