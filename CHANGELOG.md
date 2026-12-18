@@ -1,5 +1,11 @@
 # Changelog
 
+## [19.0.4](https://github.com/npm/pacote/compare/v19.0.3...v19.0.4) (2026-12-18)
+### Bug Fixes
+* [`0112d58`](https://github.com/npm/pacote/commit/0112d582fbadb27cfded1e625acb34ae9520d1a4) [#565](https://github.com/npm/pacote/pull/565) avoid ReDoS in addGitSha committish stripping (backport v19) (#565) (@reggi, Michael Smith)
+### Chores
+* [`a0e169f`](https://github.com/npm/pacote/commit/a0e169f848915f6f6d7a70f1b43c6c8f93a57ffb) [#576](https://github.com/npm/pacote/pull/576) bump @npmcli/template-oss from 5.3.0 to 5.4.0 (#576) (@dependabot[bot], @jeffkl, @Copilot)
+
 ## [19.0.3](https://github.com/npm/pacote/compare/v19.0.2...v19.0.3) (2026-10-26)
 ### Bug Fixes
 * [`0f5b096`](https://github.com/npm/pacote/commit/0f5b096c7bb6ba369ad00523a0e5713ec4a85a05) [#520](https://github.com/npm/pacote/pull/520) verify registry manifest identity (@Copilot)
