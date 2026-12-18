@@ -597,6 +597,30 @@ t.test('extract from tarball from hosted git service', { skip: isWindows && 'pos
     }
   })
 
+t.test('pass hosted auth to tarball downloads', async t => {
+  const auth = 'user:to%6ben'
+  const opts = { headers: { 'X-Test': '1', Authorization: 'Bearer old' } }
+  const withAuth = GitFetcher.tarballOpts({ auth }, opts)
+  t.equal(withAuth.forceAuth.auth, Buffer.from('user:token').toString('base64'))
+  t.equal(withAuth.headers.authorization, undefined)
+  t.equal(withAuth.replaceRegistryHost, 'never', 'keeps auth on the hosted origin')
+  t.equal(withAuth.headers.Authorization, undefined)
+  t.equal(withAuth.headers['X-Test'], '1')
+  t.equal(opts.headers.Authorization, 'Bearer old', 'does not mutate caller opts')
+
+  const usernameOnly = GitFetcher.tarballOpts({ auth: 'token' }, opts)
+  t.equal(usernameOnly.forceAuth.auth, Buffer.from('token:').toString('base64'))
+
+  const malformed = GitFetcher.tarballOpts({ auth: 'user:pa%ss' }, opts)
+  t.equal(malformed, opts, 'malformed percent escapes fall back to anonymous opts')
+
+  const gitlab = GitFetcher.tarballOpts({ type: 'gitlab', auth: 'user:pass' }, opts)
+  t.equal(gitlab, opts, 'GitLab REST archive auth is preserved by the caller')
+
+  const withoutAuth = GitFetcher.tarballOpts({}, opts)
+  t.equal(withoutAuth, opts)
+})
+
 t.test('include auth with hosted https when provided', { skip: isWindows && 'posix only' },
   async t => {
     const spec = `git+https://user:pass@127.0.0.1/repo`
