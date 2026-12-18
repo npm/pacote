@@ -1,6 +1,6 @@
 {
   "name": "pacote",
-  "version": "22.0.2",
+  "version": "22.0.3",
   "description": "JavaScript package downloader",
   "author": "GitHub Inc.",
   "bin": {
