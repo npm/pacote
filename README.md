@@ -117,6 +117,11 @@ Options object is cloned, and mutated along the way to add integrity, resolved, 
 * `resolved` Shortcut for looking up resolved values.  Should be specified if known.
 * `integrity` Expected integrity of fetched package tarball.
   If specified, tarballs with mismatched integrity values will raise an `EINTEGRITY` error.
+  Remote tarballs are checked whatever the status of the response that delivered them, not only `200 OK`.
+  If not specified, the integrity of remote tarballs is calculated while they are fetched.
+  A cached tarball that fails the check is removed from the cache and fetched again, even if `extract()` already extracted some of its files.
+  A fetched tarball that fails the check is fetched one more time, unless `extract()` had already started to extract its files.
+  In that case `extract()` rejects, and the destination folder may contain some files of the tarball.
 * `umask` Permission mode mask for extracted files and directories.
   Defaults to `0o22`.
   See "Extracted File Modes" below.

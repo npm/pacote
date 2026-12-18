@@ -2,6 +2,7 @@ const t = require('tap')
 const fs = require('node:fs')
 const http = require('node:http')
 const { resolve } = require('node:path')
+const { Minipass } = require('minipass')
 const ssri = require('ssri')
 const RemoteFetcher = require('../lib/remote.js')
 
@@ -15,6 +16,7 @@ t.cleanSnapshot = str => str.split('' + port).join('{PORT}')
 
 let abbrevIntegrity
 const requestLog = []
+const hits = {}
 t.test('start server', t => {
   const data = fs.readFileSync(abbrev)
   abbrevIntegrity = ssri.fromData(data)
@@ -26,6 +28,7 @@ t.test('start server', t => {
     res.setHeader('vary', 'Accept-Encoding')
     res.setHeader('connection', 'close')
     requestLog.push([req.url, req.headers])
+    hits[req.url] = (hits[req.url] || 0) + 1
     if (req.url === '/404') {
       res.statusCode = 404
       res.setHeader('content-type', 'application/json')
@@ -38,7 +41,19 @@ t.test('start server', t => {
     } else if (req.url === '/timeout') {
       res.statusCode = 200
       // your call is important to us
+    } else if (req.url === '/corrupt-once.tgz' && hits[req.url] === 1) {
+      const badData = Buffer.from('this is not a tarball')
+      res.setHeader('content-type', 'application/octet-stream')
+      res.setHeader('content-length', badData.length)
+      res.end(badData)
     } else {
+      if (req.url === '/created.tgz') {
+        res.statusCode = 201
+      } else if (req.url === '/multiple-choices.tgz') {
+        res.statusCode = 300
+      } else if (req.url === '/no-store.tgz') {
+        res.setHeader('cache-control', 'no-store')
+      }
       res.setHeader('content-type', 'application/octet-stream')
       res.setHeader('content-length', data.length)
       res.end(data)
@@ -116,6 +131,90 @@ t.test('known integrity', async t => {
   const f = new RemoteFetcher(url, { cache, integrity: abbrevIntegrity })
   await f.extract(me + '/good-integrity')
   t.same(f.integrity, abbrevIntegrity, 'got the right integrity back out')
+})
+
+t.test('bad integrity with a non-200 response', async t => {
+  // eslint-disable-next-line max-len
+  const integrity = 'sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=='
+  for (const name of ['created', 'multiple-choices']) {
+    const f = new RemoteFetcher(`${server}/${name}.tgz`, {
+      cache: resolve(me, `${name}-bad-cache`),
+      integrity,
+    })
+    await t.rejects(f.extract(resolve(me, `${name}-bad-integrity`)), {
+      code: 'EINTEGRITY',
+      sri: {
+        sha512: [
+          // eslint-disable-next-line max-len
+          { digest: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==' },
+        ],
+      },
+    }, `${name} response is verified`)
+  }
+  // the response was extracted while it was being verified, so it is not
+  // fetched again
+  t.equal(hits['/multiple-choices.tgz'], 1, 'did not try again after extracting files')
+})
+
+t.test('known integrity with a non-200 response', async t => {
+  // a sha1-only string catches any other algorithm being merged in
+  const integrity = ssri.fromData(fs.readFileSync(abbrev), {
+    algorithms: ['sha1'],
+  }).toString()
+  // use a fresh cache so the tarball is fetched rather than read by digest
+  const f = new RemoteFetcher(`${server}/created.tgz`, {
+    cache: resolve(me, 'created-good-cache'),
+    integrity,
+  })
+  const res = await f.extract(resolve(me, 'created-good-integrity'))
+  t.equal(res.integrity, integrity, 'integrity is unchanged')
+})
+
+t.test('integrity is computed for responses that are not cached', async t => {
+  for (const name of ['no-store', 'created']) {
+    const f = new RemoteFetcher(`${server}/${name}.tgz`, {
+      cache: resolve(me, `${name}-manifest-cache`),
+    })
+    const mani = await f.manifest()
+    t.equal(mani._integrity, String(abbrevIntegrity), `${name} integrity was computed`)
+  }
+})
+
+t.test('do not record the integrity of a response that failed', async t => {
+  const data = fs.readFileSync(abbrev)
+  let attempts = 0
+  const MockedRemoteFetcher = t.mock('../lib/remote.js', {
+    'npm-registry-fetch': async () => {
+      const body = new Minipass()
+      if (attempts++) {
+        setImmediate(() => body.end(data))
+      } else {
+        // like make-fetch-happen reading corrupted data from its cache: the
+        // error is emitted before the end of the data
+        setImmediate(() => {
+          body.emit('error', Object.assign(new Error('corrupted'), { code: 'EINTEGRITY' }))
+          body.end('this is not a tarball')
+        })
+      }
+      return { body }
+    },
+  })
+  const f = new MockedRemoteFetcher(`${server}/abbrev.tgz`, {
+    cache: resolve(me, 'failed-response-cache'),
+  })
+  const mani = await f.manifest()
+  t.equal(attempts, 2, 'tried again')
+  t.equal(mani._integrity, String(abbrevIntegrity), 'integrity of the next response')
+})
+
+t.test('try again if no files were extracted', async t => {
+  const f = new RemoteFetcher(`${server}/corrupt-once.tgz`, {
+    cache: resolve(me, 'corrupt-once-cache'),
+    integrity: String(abbrevIntegrity),
+  })
+  const res = await f.extract(resolve(me, 'corrupt-once'))
+  t.equal(res.integrity, String(abbrevIntegrity), 'extracted the right tarball')
+  t.equal(hits['/corrupt-once.tgz'], 2, 'fetched the tarball again')
 })
 
 t.test('an missing tarball', t => {
