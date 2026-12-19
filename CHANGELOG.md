@@ -1,5 +1,13 @@
 # Changelog
 
+## [22.0.2](https://github.com/npm/pacote/compare/v22.0.1...v22.0.2) (2026-12-02)
+### Dependencies
+* [`61252cd`](https://github.com/npm/pacote/commit/61252cde1313f5690fe45ec0cb65ff8bc7e10601) [#547](https://github.com/npm/pacote/pull/547) `npm-registry-fetch@20.0.2` (@jeffkl)
+* [`f0fda20`](https://github.com/npm/pacote/commit/f0fda20bf8374ac25f1e5875d5899a473d736230) [#547](https://github.com/npm/pacote/pull/547) `npm-packlist@11.3.2` (@jeffkl)
+* [`76ca6b8`](https://github.com/npm/pacote/commit/76ca6b89165e075529e6f6a24cb5f21fcc175467) [#547](https://github.com/npm/pacote/pull/547) `cacache@21.0.2` (@jeffkl)
+* [`a58001a`](https://github.com/npm/pacote/commit/a58001ae4d6acb108710aa9675345149036f409e) [#547](https://github.com/npm/pacote/pull/547) `@npmcli/run-script@11.0.1` (@jeffkl)
+* [`f923960`](https://github.com/npm/pacote/commit/f9239607b4f401484af89270de72716f855d23fa) [#547](https://github.com/npm/pacote/pull/547) `@npmcli/package-json@8.0.1` (@jeffkl)
+
 ## [22.0.1](https://github.com/npm/pacote/compare/v22.0.0...v22.0.1) (2026-10-12)
 ### Bug Fixes
 * [`c6edb33`](https://github.com/npm/pacote/commit/c6edb334639a3f992b94ba5c032e199ff1f3ddbb) [#516](https://github.com/npm/pacote/pull/516) verify registry manifest identity (@martinrrm, @Copilot)
