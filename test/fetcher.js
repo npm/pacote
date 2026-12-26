@@ -903,6 +903,45 @@ t.test('extract does not hang on data after the end of the gzip stream', async t
   t.equal(require(resolve(dir, 'out/package.json')).name, 'abbrev')
 })
 
+t.test('extract rejects EFBIG after writing part of an entry', async t => {
+  const tar = require('tar')
+  const error = Object.assign(new Error('file too large'), { code: 'EFBIG' })
+  const open = async (path, ...args) => {
+    const file = await fs.promises.open(path, ...args)
+    if (basename(path) === 'abbrev.js') {
+      const write = file.write.bind(file)
+      file.write = async data => {
+        await write(data.subarray(0, 1))
+        throw error
+      }
+    }
+    return file
+  }
+  const MockFileFetcher = t.mock('../lib/file.js', {
+    tar: {
+      ...tar,
+      extract: opts => tar.extract({ ...opts, fs: { ...fs.promises, open } }),
+    },
+  })
+  const f = new MockFileFetcher(abbrevspec, { cache: null })
+  await t.rejects(f.extract(t.testdir()), { code: 'EFBIG', tarCode: 'TAR_ENTRY_ERROR' })
+})
+
+t.test('other tar entry warnings remain nonfatal', async t => {
+  const tar = require('tar')
+  const MockFileFetcher = t.mock('../lib/file.js', {
+    tar: {
+      ...tar,
+      extract: opts => {
+        opts.onwarn('TAR_ENTRY_ERROR', 'skipping entry', { code: 'TAR_ENTRY_ERROR' })
+        return tar.extract(opts)
+      },
+    },
+  })
+  const f = new MockFileFetcher(abbrevspec, { cache: null })
+  await t.resolves(f.extract(t.testdir()))
+})
+
 t.test('extract reads the tarball to its end when tar stops while a read waits', async t => {
   // tar can stop at the end of the archive while one of its reads waits for
   // the next chunk.  That read pauses the input at the next chunk, so the
