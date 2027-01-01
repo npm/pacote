@@ -172,6 +172,26 @@ t.test('tarballFile', t => {
   t.end()
 })
 
+t.test('extract rejects when a file cannot be created on a full disk', async t => {
+  const dest = t.testdir()
+  const file = resolve(dest, 'abbrev.js')
+  const error = Object.assign(new Error('no space left on device'), {
+    code: 'ENOSPC',
+    path: file,
+  })
+  const open = fs.open
+  t.teardown(() => {
+    fs.open = open
+  })
+  fs.open = (path, ...args) => {
+    if (path === file) {
+      return process.nextTick(args.pop(), error)
+    }
+    return open(path, ...args)
+  }
+  await t.rejects(new FileFetcher(abbrevspec, { cache }).extract(dest), error)
+})
+
 t.test('extract', t => {
   const target = resolve(me, 'extract')
 
